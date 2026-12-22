@@ -14,8 +14,10 @@ import { BoundMachineImpl } from "../bound-machine.js";
 /**
  * Minimal MULTI/EXEC transaction returned by `multi()` on an isolated
  * connection. `set` returns the transaction itself for chaining; `exec`
- * resolves with the queued replies (first entry for our single SET), or
- * signals an aborted transaction (see `RedisIsolatedClientLike`).
+ * resolves with the queued replies — for our single SET that must be
+ * exactly `["OK"]` — or signals an aborted transaction (see
+ * `RedisIsolatedClientLike`). Any other resolved reply is unverifiable
+ * and is rejected rather than treated as a successful commit.
  */
 export interface RedisMultiLike {
   set(key: string, value: string): RedisMultiLike;
@@ -41,12 +43,20 @@ export interface RedisMultiLike {
  * `close` / `quit` / `destroy` / `disconnect` should exist so the
  * adapter can release the connection after the save, including after
  * failures. The official `redis` client provides all of them.
+ *
+ * A fresh duplicate does not inherit the shared client's `"error"`
+ * listener, and an EventEmitter `"error"` event with no listener
+ * crashes the process. When the connection supports `on`, the adapter
+ * therefore attaches its own `"error"` listener before connecting:
+ * errors during WATCH or a reconnect are recorded and abort the save
+ * before anything can commit unguarded, instead of being lost.
  */
 export interface RedisIsolatedClientLike {
   get(key: string): Promise<string | null>;
   watch(key: string): Promise<unknown>;
   unwatch?: () => Promise<unknown>;
   multi(): RedisMultiLike;
+  on?: (event: string, listener: (error: unknown) => void) => unknown;
   connect?: () => Promise<unknown>;
   close?: () => Promise<unknown>;
   quit?: () => Promise<unknown>;
@@ -202,6 +212,14 @@ function assertAtomicClient(client: RedisClientLike): void {
         "close()); get/set-only clients cannot be used for writes because " +
         "they would silently overwrite concurrent actors.",
     );
+  }
+}
+
+function formatRedisReply(reply: unknown): string {
+  try {
+    return JSON.stringify(reply) ?? String(reply);
+  } catch {
+    return String(reply);
   }
 }
 
@@ -499,8 +517,12 @@ export class RedisAdapter<TContext, TStates extends string> {
     const serialized = serializeSnapshot({ ...snapshot, version: newVersion });
     const id = snapshot.id;
 
-    await this.withIsolatedClient(async (client) => {
+    await this.withIsolatedClient(async (client, assertNoClientError) => {
       await client.watch(id);
+      // An error event during WATCH (e.g. the connection dropped and
+      // reconnected, losing the watch) must not let the save proceed on
+      // an unguarded connection.
+      assertNoClientError();
 
       let actualVersion: number;
       try {
@@ -541,6 +563,11 @@ export class RedisAdapter<TContext, TStates extends string> {
       const execTarget =
         queued && typeof queued.exec === "function" ? queued : transaction;
 
+      // Last guard before EXEC: no error event may have occurred since
+      // the version check. The SET is only queued locally at this
+      // point, so aborting here cannot commit anything.
+      assertNoClientError();
+
       let result: unknown;
       try {
         result = await execTarget.exec();
@@ -562,13 +589,32 @@ export class RedisAdapter<TContext, TStates extends string> {
           await readActualVersion(client, id),
         );
       }
-      if (Array.isArray(result)) {
-        const failed = result.find((entry) => entry instanceof Error);
-        if (failed) {
-          throw failed;
-        }
+      // Only one verifiable success shape exists: EXEC resolving with
+      // exactly one reply, the official client's `OK` for our SET.
+      // Anything else (non-array, wrong length, per-command error
+      // entries handled below, other values) cannot prove the guarded
+      // write committed, so it is rejected instead of being treated as
+      // success.
+      if (!Array.isArray(result) || result.length !== 1) {
+        throw new Error(
+          `Unexpected Redis reply while saving actor "${id}": ` +
+            `expected ["OK"], received ${formatRedisReply(result)}`,
+        );
       }
-      // Any other resolved EXEC reply means the transaction committed.
+      const [reply] = result;
+      if (reply instanceof Error) {
+        throw reply;
+      }
+      if (reply !== "OK") {
+        throw new Error(
+          `Unexpected Redis reply while saving actor "${id}": ` +
+            `expected ["OK"], received ${formatRedisReply(result)}`,
+        );
+      }
+      // An error event during EXEC itself also voids verification: the
+      // reply arrived, but the connection may have been re-established
+      // mid-transaction, so the guard cannot be proven intact.
+      assertNoClientError();
     });
   }
 
@@ -578,17 +624,71 @@ export class RedisAdapter<TContext, TStates extends string> {
    * including when connecting, watching, or executing fails, and when
    * the duplicated client turns out not to support transactions.
    * Cleanup failures never mask the outcome of `run`.
+   *
+   * Safety guards applied here:
+   *
+   * - A `duplicate()` that returns the shared client itself is refused
+   *   before the connection is used or closed — watching or closing it
+   *   would corrupt or tear down the shared connection.
+   * - When the duplicate supports `on`, an `"error"` listener is
+   *   attached before `connect()` (a fresh duplicate does not inherit
+   *   the shared client's listener, and an unhandled `"error"` event
+   *   crashes the process). Later errors are recorded; `run` asserts
+   *   none occurred before committing. Errors seen before the watch
+   *   starts (transient connect/reconnect noise) are cleared once
+   *   `connect()` succeeds, since no transaction state exists yet.
    */
   private async withIsolatedClient<T>(
-    run: (client: RedisIsolatedClientLike) => Promise<T>,
+    run: (
+      client: RedisIsolatedClientLike,
+      assertNoClientError: () => void,
+    ) => Promise<T>,
   ): Promise<T> {
     const isolated = this.client.duplicate();
+    if ((isolated as unknown) === (this.client as unknown)) {
+      throw new AdapterConfigError(
+        "Redis client duplicate() returned the shared client itself; " +
+          "saves require a distinct isolated connection so the shared " +
+          "connection is never watched or closed by the adapter.",
+      );
+    }
+
+    let clientError: unknown;
+    let hasClientError = false;
+    const assertNoClientError = (): void => {
+      if (hasClientError) {
+        throw clientError;
+      }
+    };
+    try {
+      if (
+        isolated &&
+        (typeof isolated === "object" || typeof isolated === "function") &&
+        typeof isolated.on === "function"
+      ) {
+        isolated.on("error", (error: unknown) => {
+          if (!hasClientError) {
+            hasClientError = true;
+            clientError = error;
+          }
+        });
+      }
+    } catch {
+      // Attaching the listener is best-effort protection for clients
+      // whose `on` behaves unexpectedly; command failures still
+      // propagate through the awaited calls below.
+    }
+
     try {
       assertIsolatedClient(isolated);
       if (typeof isolated.connect === "function") {
         await isolated.connect();
+        // Connected successfully and no watch exists yet: pre-watch
+        // transient errors cannot endanger the transaction guard.
+        hasClientError = false;
+        clientError = undefined;
       }
-      return await run(isolated);
+      return await run(isolated, assertNoClientError);
     } finally {
       await closeIsolatedClient(isolated);
     }

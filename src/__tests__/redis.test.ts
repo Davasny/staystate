@@ -22,6 +22,8 @@ interface MockConnection extends RedisIsolatedClientLike {
     options?: { NX?: true },
   ): Promise<string | null>;
   duplicate(): MockConnection;
+  on(event: string, listener: (error: unknown) => void): unknown;
+  emitError(error: unknown): void;
   connect(): Promise<unknown>;
   close(): Promise<void>;
   quit(): Promise<string>;
@@ -36,6 +38,17 @@ interface MockRedisOptions {
   failConnect?: Error;
   failExec?: Error;
   failClose?: Error;
+  /** Emit this error (EventEmitter-style) while connecting. */
+  errorOnConnect?: Error;
+  /** Emit this error while WATCH is in flight, then still reply OK. */
+  errorOnWatch?: Error;
+  /** Emit this error during EXEC, then still apply and reply ["OK"]. */
+  errorDuringExec?: Error;
+  /**
+   * When present as a key, EXEC resolves with this value instead of
+   * applying the queued writes (unverifiable-reply scenarios).
+   */
+  execReply?: unknown;
 }
 
 /**
@@ -49,7 +62,10 @@ interface MockRedisOptions {
  * like the official client. Every connection is recorded in
  * `connections` (index 0 is the shared/main client) so tests can assert
  * that WATCH/MULTI only ever happen on isolated connections and that
- * they are always closed.
+ * they are always closed. `"error"` listeners registered via `on` are
+ * invoked by `emitError` (and by the `errorOnConnect` / `errorOnWatch`
+ * / `errorDuringExec` options); emitting with no listener throws, like
+ * a real EventEmitter.
  */
 function createMockRedisClient(
   store: Map<string, string>,
@@ -60,6 +76,17 @@ function createMockRedisClient(
   function createConnection(): MockConnection {
     const watched = new Map<string, string | null>();
     let queued: Array<{ key: string; value: string }> = [];
+    const errorListeners: Array<(error: unknown) => void> = [];
+    // Mirror EventEmitter semantics: an "error" event with no listener
+    // throws (and would crash a real process if uncaught).
+    const emitError = (error: unknown): void => {
+      if (errorListeners.length === 0) {
+        throw error;
+      }
+      for (const listener of errorListeners) {
+        listener(error);
+      }
+    };
 
     const transaction: RedisMultiLike = {
       set: vi.fn((key: string, value: string) => {
@@ -72,6 +99,11 @@ function createMockRedisClient(
         }
         if (options.failExec) {
           throw options.failExec;
+        }
+        if ("execReply" in options) {
+          watched.clear();
+          queued = [];
+          return options.execReply;
         }
         for (const [key, valueAtWatch] of watched) {
           if ((store.get(key) ?? null) !== valueAtWatch) {
@@ -86,6 +118,9 @@ function createMockRedisClient(
             }
             return null;
           }
+        }
+        if (options.errorDuringExec) {
+          emitError(options.errorDuringExec);
         }
         const results = queued.map(({ key, value }) => {
           store.set(key, value);
@@ -108,6 +143,9 @@ function createMockRedisClient(
       }),
       watch: vi.fn((key: string) => {
         watched.set(key, store.get(key) ?? null);
+        if (options.errorOnWatch) {
+          emitError(options.errorOnWatch);
+        }
         return Promise.resolve("OK");
       }),
       unwatch: vi.fn(() => {
@@ -116,11 +154,21 @@ function createMockRedisClient(
       }),
       multi: vi.fn(() => transaction),
       duplicate: vi.fn(() => createConnection()),
-      connect: vi.fn(() =>
-        options.failConnect
-          ? Promise.reject(options.failConnect)
-          : Promise.resolve(),
-      ),
+      on: vi.fn((event: string, listener: (error: unknown) => void) => {
+        if (event === "error") {
+          errorListeners.push(listener);
+        }
+        return undefined;
+      }),
+      emitError: (error: unknown) => emitError(error),
+      connect: vi.fn(async () => {
+        if (options.errorOnConnect) {
+          emitError(options.errorOnConnect);
+        }
+        if (options.failConnect) {
+          throw options.failConnect;
+        }
+      }),
       close: vi.fn(() =>
         options.failClose
           ? Promise.reject(options.failClose)
@@ -379,15 +427,22 @@ describe("RedisAdapter", () => {
         updatedAt: new Date(),
       };
       await adapter.save(legacySnapshot);
-      expect(JSON.parse(store.get("legacy-1")!).version).toBe(1);
+      const storedAfterSave = store.get("legacy-1");
+      if (!storedAfterSave) {
+        throw new Error("expected stored legacy snapshot after save");
+      }
+      expect(JSON.parse(storedAfterSave).version).toBe(1);
 
       // The same version-less snapshot is now stale and must not overwrite.
       await expect(
         adapter.save({ ...legacySnapshot, context: { count: 3, name: "x" } }),
       ).rejects.toThrow(ActorConflictError);
+      const storedAfterConflict = store.get("legacy-1");
+      if (!storedAfterConflict) {
+        throw new Error("expected stored legacy snapshot after conflict");
+      }
       expect(
-        (JSON.parse(store.get("legacy-1")!) as { context: TestContext })
-          .context,
+        (JSON.parse(storedAfterConflict) as { context: TestContext }).context,
       ).toEqual({ count: 2, name: "new" });
     });
 
@@ -406,8 +461,10 @@ describe("RedisAdapter", () => {
       await adapter.save({ ...created, state: "running", version: 1 });
 
       expect(connections).toHaveLength(2);
-      const main = connections[0]!;
-      const isolated = connections[1]!;
+      const [main, isolated] = connections;
+      if (!main || !isolated) {
+        throw new Error("expected main and isolated mock connections");
+      }
       expect(main.duplicate).toHaveBeenCalledTimes(1);
       expect(main.watch).not.toHaveBeenCalled();
       expect(main.multi).not.toHaveBeenCalled();
@@ -419,8 +476,15 @@ describe("RedisAdapter", () => {
       const watchOrder = vi.mocked(isolated.watch).mock.invocationCallOrder[0];
       const getOrder = vi.mocked(isolated.get).mock.invocationCallOrder[0];
       const multiOrder = vi.mocked(isolated.multi).mock.invocationCallOrder[0];
-      expect(watchOrder).toBeLessThan(getOrder!);
-      expect(getOrder).toBeLessThan(multiOrder!);
+      if (
+        watchOrder === undefined ||
+        getOrder === undefined ||
+        multiOrder === undefined
+      ) {
+        throw new Error("expected watch/get/multi invocation order");
+      }
+      expect(watchOrder).toBeLessThan(getOrder);
+      expect(getOrder).toBeLessThan(multiOrder);
     });
 
     it("overlapping saves of the same version: exactly one commits, the other conflicts without overwriting", async () => {
@@ -435,12 +499,15 @@ describe("RedisAdapter", () => {
 
       await adapter.create("test-1", "idle", { count: 0, name: "a" });
       const loaded = await adapter.load("test-1");
+      if (!loaded) {
+        throw new Error("expected actor to load");
+      }
 
       const firstContext = { count: 1, name: "first" };
       const secondContext = { count: 2, name: "second" };
       const results = await Promise.allSettled([
-        adapter.save({ ...loaded!, context: firstContext, version: 1 }),
-        adapter.save({ ...loaded!, context: secondContext, version: 1 }),
+        adapter.save({ ...loaded, context: firstContext, version: 1 }),
+        adapter.save({ ...loaded, context: secondContext, version: 1 }),
       ]);
 
       expect(
@@ -454,7 +521,11 @@ describe("RedisAdapter", () => {
 
       const winnerContext =
         results[0]?.status === "fulfilled" ? firstContext : secondContext;
-      const stored = JSON.parse(store.get("test-1")!) as {
+      const storedJson = store.get("test-1");
+      if (!storedJson) {
+        throw new Error("expected stored snapshot");
+      }
+      const stored = JSON.parse(storedJson) as {
         context: TestContext;
         version: number;
       };
@@ -512,7 +583,7 @@ describe("RedisAdapter", () => {
       // Exactly one isolated connection for the save — no retry created
       // another — and it was closed.
       expect(abortConnections).toHaveLength(2);
-      expect(abortConnections[1]!.close).toHaveBeenCalledTimes(1);
+      expect(abortConnections[1]?.close).toHaveBeenCalledTimes(1);
     }
 
     it("aborted EXEC (null reply) conflicts with the actual version and never replays", async () => {
@@ -542,9 +613,9 @@ describe("RedisAdapter", () => {
       // The save committed; the failing close must not fail it, and the
       // next-best release (quit) is attempted instead.
       await adapter.save({ ...created, state: "running", version: 1 });
-      const isolated = cleanupConnections.at(-1)!;
-      expect(isolated.close).toHaveBeenCalledTimes(1);
-      expect(isolated.quit).toHaveBeenCalledTimes(1);
+      const isolated = cleanupConnections.at(-1);
+      expect(isolated?.close).toHaveBeenCalledTimes(1);
+      expect(isolated?.quit).toHaveBeenCalledTimes(1);
 
       // A failing save still surfaces its own error, not the cleanup one.
       const { client: failingClient } = createMockRedisClient(cleanupStore, {
@@ -563,6 +634,152 @@ describe("RedisAdapter", () => {
       ).rejects.toThrow("exec boom");
     });
 
+    it("refuses a duplicate() that returns the shared client, without using or closing it", async () => {
+      const main = connections[0];
+      if (!main) {
+        throw new Error("expected the shared mock connection");
+      }
+      vi.mocked(main.duplicate).mockImplementation(() => main);
+      const adapter = new RedisAdapter<TestContext, TestStates>({
+        client: mockClient,
+      });
+
+      const created = await adapter.create("test-1", "idle", {
+        count: 0,
+        name: "a",
+      });
+      await expect(
+        adapter.save({ ...created, state: "running", version: 1 }),
+      ).rejects.toThrow(AdapterConfigError);
+      await expect(
+        adapter.save({ ...created, state: "running", version: 1 }),
+      ).rejects.toThrow(/shared client itself/);
+
+      // The shared connection was neither watched, connected, listened
+      // to, nor closed by the refused save attempts.
+      expect(main.watch).not.toHaveBeenCalled();
+      expect(main.multi).not.toHaveBeenCalled();
+      expect(main.connect).not.toHaveBeenCalled();
+      expect(main.on).not.toHaveBeenCalled();
+      expect(main.close).not.toHaveBeenCalled();
+      expect(main.quit).not.toHaveBeenCalled();
+      expect(main.destroy).not.toHaveBeenCalled();
+      expect(connections).toHaveLength(1);
+    });
+
+    it("attaches an error listener to the duplicate before connect and refuses to commit after an error during WATCH", async () => {
+      const { client, connections: errorConnections } = createMockRedisClient(
+        store,
+        {
+          errorOnWatch: new Error("socket dropped during watch"),
+        },
+      );
+      const adapter = new RedisAdapter<TestContext, TestStates>({
+        client,
+      });
+      const created = await adapter.create("test-1", "idle", {
+        count: 0,
+        name: "a",
+      });
+      const storedBefore = store.get("test-1");
+
+      await expect(
+        adapter.save({ ...created, state: "running", version: 1 }),
+      ).rejects.toThrow("socket dropped during watch");
+      expect(store.get("test-1")).toBe(storedBefore);
+
+      const isolated = errorConnections.at(-1);
+      if (!isolated) {
+        throw new Error("expected an isolated mock connection");
+      }
+      expect(isolated.on).toHaveBeenCalledWith("error", expect.any(Function));
+      expect(isolated.multi).not.toHaveBeenCalled();
+      expect(isolated.close).toHaveBeenCalledTimes(1);
+      const onOrder = vi.mocked(isolated.on).mock.invocationCallOrder[0];
+      const connectOrder = vi.mocked(isolated.connect).mock
+        .invocationCallOrder[0];
+      if (onOrder === undefined || connectOrder === undefined) {
+        throw new Error("expected on() before connect() on the duplicate");
+      }
+      expect(onOrder).toBeLessThan(connectOrder);
+    });
+
+    it("an error event before the watch neither crashes nor fails an otherwise healthy save", async () => {
+      const { client, connections: connectConnections } = createMockRedisClient(
+        store,
+        {
+          errorOnConnect: new Error("transient connect reset"),
+        },
+      );
+      const adapter = new RedisAdapter<TestContext, TestStates>({
+        client,
+      });
+      const created = await adapter.create("test-1", "idle", {
+        count: 0,
+        name: "a",
+      });
+
+      // The mock throws when an error is emitted with no listener, so
+      // resolving here proves the adapter attached one before connect.
+      await adapter.save({ ...created, state: "running", version: 1 });
+      const loaded = await adapter.load("test-1");
+      expect(loaded?.state).toBe("running");
+      expect(loaded?.version).toBe(1);
+      expect(connectConnections.at(-1)?.on).toHaveBeenCalledWith(
+        "error",
+        expect.any(Function),
+      );
+    });
+
+    it("an error event during EXEC voids an otherwise OK reply", async () => {
+      const { client, connections: execConnections } = createMockRedisClient(
+        store,
+        {
+          errorDuringExec: new Error("socket dropped during exec"),
+        },
+      );
+      const adapter = new RedisAdapter<TestContext, TestStates>({
+        client,
+      });
+      const created = await adapter.create("test-1", "idle", {
+        count: 0,
+        name: "a",
+      });
+
+      await expect(
+        adapter.save({ ...created, state: "running", version: 1 }),
+      ).rejects.toThrow("socket dropped during exec");
+      expect(execConnections.at(-1)?.close).toHaveBeenCalledTimes(1);
+    });
+
+    it("rejects unverifiable EXEC replies instead of treating them as commits", async () => {
+      for (const execReply of [
+        "OK",
+        [],
+        ["OK", "OK"],
+        [null],
+        [1],
+        undefined,
+        {},
+      ] as unknown[]) {
+        const replyStore = new Map<string, string>();
+        const { client } = createMockRedisClient(replyStore, { execReply });
+        const adapter = new RedisAdapter<TestContext, TestStates>({
+          client,
+        });
+        const created = await adapter.create("test-1", "idle", {
+          count: 0,
+          name: "a",
+        });
+        const storedBefore = replyStore.get("test-1");
+
+        await expect(
+          adapter.save({ ...created, state: "running", version: 1 }),
+        ).rejects.toThrow(/Unexpected Redis reply/);
+        expect(replyStore.get("test-1")).toBe(storedBefore);
+      }
+    });
+
     it("propagates connection failures instead of falling back to a non-atomic write", async () => {
       const { client: failingClient, connections: failingConnections } =
         createMockRedisClient(store, {
@@ -576,12 +793,15 @@ describe("RedisAdapter", () => {
       await adapter.create("test-1", "idle", { count: 0, name: "a" });
       const storedBefore = store.get("test-1");
       const loaded = await adapter.load("test-1");
+      if (!loaded) {
+        throw new Error("expected actor to load");
+      }
 
       // …but the save cannot even connect its isolated connection: the
       // operational error propagates, nothing is written, and the
       // half-open duplicate is still released.
       await expect(
-        adapter.save({ ...loaded!, state: "running", version: 1 }),
+        adapter.save({ ...loaded, state: "running", version: 1 }),
       ).rejects.toThrow("redis connection lost");
       expect(store.get("test-1")).toBe(storedBefore);
       const isolated = failingConnections.at(-1);
@@ -645,7 +865,7 @@ describe("RedisAdapter", () => {
       expect(store.has("date-1")).toBe(false);
 
       const circular: Record<string, unknown> = { count: 0, name: "x" };
-      circular["self"] = circular;
+      circular.self = circular;
       await expect(
         adapter.create("circ-1", "idle", circular as unknown as TestContext),
       ).rejects.toThrow(/JSON-safe/);
@@ -684,7 +904,10 @@ describe("RedisAdapter", () => {
       // Verify stored JSON
       const storedJson = store.get("test-1");
       expect(storedJson).toBeDefined();
-      const stored = JSON.parse(storedJson!);
+      if (!storedJson) {
+        throw new Error("expected stored snapshot");
+      }
+      const stored = JSON.parse(storedJson);
       expect(stored.id).toBe("test-1");
       expect(stored.state).toBe("idle");
       expect(stored.context).toEqual({ count: 0, name: "new" });
@@ -750,7 +973,10 @@ describe("RedisAdapter", () => {
 
       const storedJson = store.get("test-1");
       expect(storedJson).toBeDefined();
-      const stored = JSON.parse(storedJson!);
+      if (!storedJson) {
+        throw new Error("expected stored snapshot");
+      }
+      const stored = JSON.parse(storedJson);
       expect(stored.id).toBe("test-1");
       expect(stored.state).toBe("running");
       expect(stored.context).toEqual({ count: 10, name: "updated" });
@@ -888,7 +1114,10 @@ describe("withRedis", () => {
       // Verify persisted in Redis
       const storedJson = store.get("sub_123");
       expect(storedJson).toBeDefined();
-      const stored = JSON.parse(storedJson!);
+      if (!storedJson) {
+        throw new Error("expected stored snapshot");
+      }
+      const stored = JSON.parse(storedJson);
       expect(stored.state).toBe("active");
       expect(stored.context.plan).toBe("pro");
     });
