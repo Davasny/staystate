@@ -95,12 +95,14 @@ if (actor.can("confirm", { customerId: "customer-456" })) {
 Context filtering in practice (`start` is omitted while `ready` is `false`; `reset` is unguarded on the same state):
 
 ```typescript
+import { withRedis } from "machin/redis";
+
 const jobMachine = machine<{ ready: boolean }>().define({
   initial: "idle",
   states: {
     idle: {
       on: {
-        start: { guard: (ctx) => ctx.ready, target: "running" },
+        start: [{ guard: (ctx) => ctx.ready, target: "running" }],
         reset: { target: "idle" },
       },
     },
@@ -108,7 +110,11 @@ const jobMachine = machine<{ ready: boolean }>().define({
   },
 });
 
-actor.nextEvents; // ["reset"] when ready is false; ["start", "reset"] when true
+// client: your connected official redis client (see Storage adapters)
+const jobActor = await withRedis(jobMachine, { client }).createActor("job-123", {
+  ready: false,
+});
+jobActor.nextEvents; // ["reset"] — "start" is omitted while ready is false
 ```
 
 Caveat: payload-guard detection uses `Function.length`, which stops counting at the first default or rest parameter — `(ctx, payload = {}) => …` and `(ctx, ...rest) => …` are treated as context-only and evaluated with `undefined`/the default, so they may be wrongly omitted. Declare a plain second parameter (`(ctx, payload) => …`) to get candidate treatment in `nextEvents`; `can()` remains exact either way.
@@ -257,7 +263,7 @@ const boundMachine = withRedis(orderMachine, { client });
 
 Writes require an atomic client — there is no non-atomic fallback:
 
-- **Redis:** use the official `redis` client (`createClient().connect()`). Creation is a single atomic `SET key value NX` (create-if-absent). Each save duplicates the client onto an isolated connection and runs an optimistic-locking `WATCH` → version check → `MULTI`/`EXEC` compare-and-swap there — the shared connection never carries `WATCH` state — so a stale writer gets `ActorConflictError` instead of overwriting newer state. The client must therefore support `set(..., { NX: true })` and `duplicate()` (whose duplicate supports `watch()`/`multi()`/`connect()`/`close()`); a get/set-only client can load snapshots, but writes reject with `AdapterConfigError` before anything is written. There is no non-atomic fallback.
+- **Redis:** use the official `redis` client. Creation is one atomic `SET … NX`; saves duplicate the client to an isolated connection for a version-checked `WATCH`/`MULTI`/`EXEC` compare-and-swap. Writes require `set(…, { NX: true })` and `duplicate()` support — otherwise they reject with `AdapterConfigError` before anything is written. There is no non-atomic fallback.
 - **Drizzle:** saves must verify the affected row, via `returning()` or a `run()` result reporting `changes`/`rowsAffected`/`rowCount`. A driver/build reporting neither refuses the save with `AdapterConfigError` before the update (and before any entry) runs.
 
 ## Table schema
