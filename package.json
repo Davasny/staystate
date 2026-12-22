@@ -38,6 +38,7 @@
     "test:coverage": "vitest run --coverage",
     "test:types": "vitest run --typecheck",
     "test:release": "node .github/scripts/validate-version.test.cjs",
+    "test:package": "node .github/scripts/check-package.mjs",
     "lint": "tsc --noEmit",
     "check": "biome check . && pnpm lint && pnpm test",
     "publish:local": "yalc publish"
