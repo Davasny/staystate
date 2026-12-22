@@ -1,4 +1,4 @@
-import { describe, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import { createActorFromSnapshot } from "@/actor.js";
 import type {
   Adapter,
@@ -117,21 +117,19 @@ describe("Type Inference", () => {
       },
     });
 
-    machine<Record<string, never>>().define({
-      // @ts-expect-error - "invalid" is not a valid state
-      initial: "invalid",
-      states: {
-        idle: {},
-        running: {},
-      },
-    });
+    expect(() =>
+      machine<Record<string, never>>().define({
+        // @ts-expect-error - "invalid" is not a valid state
+        initial: "invalid",
+        states: {
+          idle: {},
+          running: {},
+        },
+      }),
+    ).toThrow(/Initial state "invalid" is not one of the defined states/);
   });
 
-  it.skip("enforces transition target must be one of defined states", () => {
-    // NOTE: This validation is not currently implemented due to type inference constraints
-    // The InputStateNode type uses { target: string } which accepts any string
-    // TODO: Implement target validation at the machine() function level
-
+  it("enforces transition target must be one of defined states", () => {
     // This should compile fine
     machine<Record<string, never>>().define({
       initial: "idle",
@@ -141,14 +139,35 @@ describe("Type Inference", () => {
       },
     });
 
-    // This SHOULD error but doesn't currently - target validation not implemented
-    machine<Record<string, never>>().define({
-      initial: "idle",
-      states: {
-        idle: { on: { start: { target: "nonexistent" } } },
-        running: {},
-      },
-    });
+    // Unknown `on` targets (single and array forms) are rejected at
+    // compile time and at runtime.
+    expect(() =>
+      machine<Record<string, never>>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            // @ts-expect-error - "nonexistent" is not a defined state
+            on: { start: { target: "nonexistent" } },
+          },
+          running: {},
+        },
+      }),
+    ).toThrow(/targets unknown state "nonexistent"/);
+
+    expect(() =>
+      machine<Record<string, never>>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            on: {
+              // @ts-expect-error - "nonexistent" is not a defined state
+              start: [{ target: "running" }, { target: "nonexistent" }],
+            },
+          },
+          running: {},
+        },
+      }),
+    ).toThrow(/targets unknown state "nonexistent"/);
   });
 
   it("enforces entry state must have onSuccess", () => {
@@ -217,29 +236,31 @@ describe("Type Inference", () => {
   it("rejects invalid targets inside onSuccess guarded arrays", () => {
     type NameContext = { name: string };
 
-    machine<NameContext>().define({
-      initial: "idle",
-      states: {
-        idle: { on: { activate: { target: "activating" } } },
-        activating: {
-          entry: (ctx, event: { name: string }) => {
-            const result: NameContext = { ...ctx, name: event.name };
-            return result;
+    expect(() =>
+      machine<NameContext>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { activate: { target: "activating" } } },
+          activating: {
+            entry: (ctx, event: { name: string }) => {
+              const result: NameContext = { ...ctx, name: event.name };
+              return result;
+            },
+            // @ts-expect-error - invalid onSuccess guarded target
+            onSuccess: [
+              {
+                guard: (ctx) => ctx.name.length > 0,
+                target: "active",
+              },
+              {
+                target: "does_not_exist",
+              },
+            ],
           },
-          // @ts-expect-error - invalid onSuccess guarded target
-          onSuccess: [
-            {
-              guard: (ctx) => ctx.name.length > 0,
-              target: "active",
-            },
-            {
-              target: "does_not_exist",
-            },
-          ],
+          active: {},
         },
-        active: {},
-      },
-    });
+      }),
+    ).toThrow(/targets unknown state "does_not_exist"/);
   });
 
   it("allows async entry with only ctx parameter alongside guarded onSuccess", () => {
@@ -271,6 +292,361 @@ describe("Type Inference", () => {
         },
         done: {},
         failed: {},
+      },
+    });
+  });
+
+  it("payload-free entries take no send payload; payload entries require theirs", async () => {
+    type Ctx = { n: number };
+
+    const freeMachine = machine<Ctx>().define({
+      initial: "a",
+      states: {
+        a: { on: { go: { target: "b" } } },
+        b: { entry: (ctx) => ctx, onSuccess: { target: "c" } },
+        c: {},
+      },
+    });
+    const throwingMachine = machine<Ctx>().define({
+      initial: "a",
+      states: {
+        a: { on: { go: { target: "b" } } },
+        b: {
+          entry: () => {
+            throw new Error("x");
+          },
+          onSuccess: { target: "c" },
+          onError: { target: "c" },
+        },
+        c: {},
+      },
+    });
+    const requiredMachine = machine<Ctx>().define({
+      initial: "a",
+      states: {
+        a: { on: { go: { target: "b" } } },
+        b: {
+          entry: (ctx, event: { amount: number }) => ({
+            ...ctx,
+            n: event.amount,
+          }),
+          onSuccess: { target: "c" },
+        },
+        c: { on: { go: { target: "d" } } },
+        d: {},
+      },
+    });
+
+    const adapter: Adapter<Ctx, string> = {
+      load: async () => null,
+      create: async (_id, state, context) => ({
+        id: "x",
+        state: state as string,
+        errorMessage: "",
+        context,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+      save: async () => undefined,
+    };
+    const snapshot = {
+      id: "x",
+      state: "a",
+      errorMessage: "",
+      context: { n: 0 },
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const freeActor = createActorFromSnapshot(
+      snapshot as Snapshot<Ctx, "a" | "b" | "c">,
+      freeMachine,
+      adapter as Adapter<Ctx, "a" | "b" | "c">,
+    );
+    const throwingActor = createActorFromSnapshot(
+      snapshot as Snapshot<Ctx, "a" | "b" | "c">,
+      throwingMachine,
+      adapter as Adapter<Ctx, "a" | "b" | "c">,
+    );
+    const requiredActor = createActorFromSnapshot(
+      snapshot as Snapshot<Ctx, "a" | "b" | "c" | "d">,
+      requiredMachine,
+      adapter as Adapter<Ctx, "a" | "b" | "c" | "d">,
+    );
+
+    // Payload-free entries (1-arg and 0-arg) send with no payload argument.
+    const freeResult = await freeActor.send("go");
+    expect(freeResult.state).toBe("c");
+    await throwingActor.send("go");
+    expect(throwingActor.can("go")).toBe(true);
+
+    // The same event name also targets a plain state ("d") from "c"; the
+    // payload is still required and `undefined` is not a valid payload.
+    const requiredResult = await requiredActor.send("go", { amount: 7 });
+    expect(requiredResult.context.n).toBe(7);
+    expect(requiredActor.can("go", { amount: 1 })).toBe(true);
+
+    // Negative cases: checked by tsc, never invoked.
+    async function _negativeCases(): Promise<void> {
+      // @ts-expect-error - payload-free event takes no second argument
+      await freeActor.send("go", { amount: 1 });
+      // @ts-expect-error - payload is required
+      await requiredActor.send("go");
+      // @ts-expect-error - undefined is not the required payload
+      await requiredActor.send("go", undefined);
+      // @ts-expect-error - wrong payload shape
+      await requiredActor.send("go", { amount: "x" });
+      // @ts-expect-error - can() also requires the payload
+      requiredActor.can("go");
+      // @ts-expect-error - can() arity matches send(): no payload here
+      freeActor.can("go", { amount: 1 });
+      // @ts-expect-error - can() also rejects the wrong payload shape
+      requiredActor.can("go", { amount: "x" });
+    }
+    void _negativeCases;
+  });
+
+  it("rejects guard payloads that access unknown properties", () => {
+    type Ctx = { n: number };
+
+    machine<Ctx>().define({
+      initial: "a",
+      states: {
+        a: {
+          on: {
+            go: [
+              {
+                // @ts-expect-error - annotated payload has no "bogus" prop
+                guard: (_ctx, payload: { amount: number }) => payload.bogus > 0,
+                target: "b",
+              },
+            ],
+          },
+        },
+        b: {
+          entry: (ctx, event: { amount: number }) => ({
+            ...ctx,
+            n: event.amount,
+          }),
+          onSuccess: { target: "c" },
+        },
+        c: {},
+      },
+    });
+
+    machine<Ctx>().define({
+      initial: "a",
+      states: {
+        a: {
+          on: {
+            go: [
+              {
+                // @ts-expect-error - guard payload is unknown unless annotated
+                guard: (_ctx, payload) => payload.amount > 0,
+                target: "b",
+              },
+            ],
+          },
+        },
+        b: {
+          entry: (ctx, event: { amount: number }) => ({
+            ...ctx,
+            n: event.amount,
+          }),
+          onSuccess: { target: "c" },
+        },
+        c: {},
+      },
+    });
+
+    // Same typo check when the guarded branch targets a plain state.
+    machine<Ctx>().define({
+      initial: "a",
+      states: {
+        a: {
+          on: {
+            go: [
+              {
+                // @ts-expect-error - annotated payload has no "bogus" prop
+                guard: (_ctx, payload: { amount: number }) => payload.bogus > 0,
+                target: "c",
+              },
+            ],
+          },
+        },
+        c: {},
+      },
+    });
+
+    // The annotated guard payload must accept the target entry payload:
+    // the same payload is passed to both.
+    machine<Ctx>().define({
+      initial: "a",
+      states: {
+        a: {
+          on: {
+            // @ts-expect-error - guard payload { wrong } does not accept entry payload { amount }
+            go: [
+              {
+                guard: (_ctx, payload: { wrong: number }) => payload.wrong > 0,
+                target: "b",
+              },
+            ],
+          },
+        },
+        b: {
+          entry: (ctx, event: { amount: number }) => ({
+            ...ctx,
+            n: event.amount,
+          }),
+          onSuccess: { target: "c" },
+        },
+        c: {},
+      },
+    });
+  });
+
+  it("payload-guarded transitions to plain states require the annotated payload", async () => {
+    type Ctx = { enabled: boolean };
+
+    const m = machine<Ctx>().define({
+      initial: "idle",
+      states: {
+        idle: {
+          on: {
+            activate: [
+              {
+                guard: (ctx, payload: { code: string }) =>
+                  ctx.enabled && payload.code === "go",
+                target: "active",
+              },
+              { target: "blocked" },
+            ],
+            plain: { target: "blocked" },
+          },
+        },
+        active: {},
+        blocked: {},
+      },
+    });
+
+    // The annotated guard payload drives arity even though neither target
+    // has an entry; the plain fallback branch does not leak `undefined`.
+    expectTypeOf<
+      PayloadForEvent<typeof m.config.states, "activate">
+    >().toEqualTypeOf<{ code: string }>();
+    expectTypeOf<
+      PayloadForEvent<typeof m.config.states, "plain">
+    >().toEqualTypeOf<undefined>();
+
+    const adapter: Adapter<Ctx, "idle" | "active" | "blocked"> = {
+      load: async () => null,
+      create: async (_id, state, context) => ({
+        id: "x",
+        state,
+        errorMessage: "",
+        context,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+      save: async () => undefined,
+    };
+    const makeActor = (enabled: boolean) =>
+      createActorFromSnapshot(
+        {
+          id: "x",
+          state: "idle",
+          errorMessage: "",
+          context: { enabled },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        adapter,
+      );
+
+    const enabled = makeActor(true);
+    expect(enabled.can("activate", { code: "go" })).toBe(true);
+    expect(enabled.can("activate", { code: "no" })).toBe(true); // fallback
+    expect(enabled.can("plain")).toBe(true);
+    expect((await enabled.send("activate", { code: "go" })).state).toBe(
+      "active",
+    );
+    expect((await makeActor(true).send("activate", { code: "no" })).state).toBe(
+      "blocked",
+    );
+
+    // Negative cases: checked by tsc, never invoked.
+    async function _negativeCases(): Promise<void> {
+      // @ts-expect-error - annotated guard payload is required
+      await enabled.send("activate");
+      // @ts-expect-error - undefined is not the annotated payload
+      await enabled.send("activate", undefined);
+      // @ts-expect-error - wrong annotated payload shape
+      await enabled.send("activate", { code: 1 });
+      // @ts-expect-error - can() matches send() arity
+      enabled.can("activate");
+      // @ts-expect-error - plain event takes no payload
+      enabled.can("plain", { code: "go" });
+    }
+    void _negativeCases;
+  });
+
+  it("rejects chained and initial entries that require a payload", () => {
+    type Ctx = { n: number };
+
+    // @ts-expect-error - onSuccess target "c" has an entry requiring a payload; chained entries run without one
+    machine<Ctx>().define({
+      initial: "a",
+      states: {
+        a: { on: { go: { target: "b" } } },
+        b: {
+          entry: (ctx, event: { amount: number }) => ({
+            ...ctx,
+            n: event.amount,
+          }),
+          onSuccess: { target: "c" },
+        },
+        c: {
+          entry: (ctx, _event: { other: string }) => ({ ...ctx, n: ctx.n }),
+          onSuccess: { target: "d" },
+        },
+        d: {},
+      },
+    });
+
+    // @ts-expect-error - onError target "c" has an entry requiring a payload; chained entries run without one
+    machine<Ctx>().define({
+      initial: "a",
+      states: {
+        a: { on: { go: { target: "b" } } },
+        b: {
+          entry: (ctx) => ctx,
+          onSuccess: { target: "d" },
+          onError: { target: "c" },
+        },
+        c: {
+          entry: (ctx, event: { other: string }) => ({
+            ...ctx,
+            n: event.other.length,
+          }),
+          onSuccess: { target: "d" },
+        },
+        d: {},
+      },
+    });
+
+    // @ts-expect-error - initial state "b" has an entry requiring a payload; initial entries run without one
+    machine<Ctx>().define({
+      initial: "b",
+      states: {
+        b: {
+          entry: (ctx, event: { amount: number }) => ({
+            ...ctx,
+            n: event.amount,
+          }),
+          onSuccess: { target: "c" },
+        },
+        c: {},
       },
     });
   });
@@ -334,11 +710,9 @@ describe("Type Inference", () => {
           on: {
             start: [
               {
-                guard: (ctx, payload) => {
+                guard: (ctx, payload: { name: string; attempts: number }) => {
                   const typedContext: MyContext = ctx;
-                  const typedPayload: { name: string; attempts: number } =
-                    payload;
-                  return typedPayload.attempts > typedContext.attempts;
+                  return payload.attempts > typedContext.attempts;
                 },
                 target: "starting",
               },
@@ -475,11 +849,11 @@ describe("Type Inference", () => {
           on: {
             begin: [
               {
-                guard: (_ctx, payload) => {
-                  const typedPayload:
-                    | { invoiceId: string }
-                    | { customerId: string } = payload;
-                  return "invoiceId" in typedPayload;
+                guard: (
+                  _ctx,
+                  payload: { invoiceId: string } | { customerId: string },
+                ) => {
+                  return "invoiceId" in payload;
                 },
                 target: "invoice_flow",
               },
@@ -643,14 +1017,3 @@ describe("Exported Infer Type Utilities", () => {
     expectTypeOf<Context>().toEqualTypeOf<ComplexContext>();
   });
 });
-
-// Helper to prevent unused variable errors
-function expect<T>(value: T): { toBeUndefined: () => void } {
-  return {
-    toBeUndefined: () => {
-      if (value !== undefined) {
-        throw new Error("Expected undefined");
-      }
-    },
-  };
-}

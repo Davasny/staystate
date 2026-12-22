@@ -84,6 +84,200 @@ type InvalidErrorTarget<TStateNodes> = {
     : never;
 }[keyof TStateNodes];
 
+type InvalidEventTarget<TStateNodes> = {
+  [K in keyof TStateNodes]: TStateNodes[K] extends { on?: infer TOn }
+    ? TOn extends Record<string, unknown>
+      ? {
+          [E in keyof TOn]: Exclude<
+            ExtractTargets<TOn[E]>,
+            keyof TStateNodes & string
+          > extends never
+            ? never
+            : K;
+        }[keyof TOn]
+      : never
+    : never;
+}[keyof TStateNodes];
+
+/**
+ * One branch is invalid when it annotates a concrete guard payload that
+ * its target's entry payload is not assignable to: the same payload is
+ * passed to the guard and then to the entry, so the entry payload must be
+ * acceptable to the guard annotation. Plain or payload-free targets and
+ * unannotated (`unknown`) guard payloads are always acceptable. A guard
+ * annotated as a union covering the entry payload (discriminant idiom)
+ * passes.
+ */
+type GuardBranchIsInvalid<TStateNodes, TBranch> = TBranch extends {
+  target: infer TTarget;
+}
+  ? ExtractGuardPayload<TBranch> extends infer TGuardPayload
+    ? [TGuardPayload] extends [undefined]
+      ? false
+      : TTarget extends keyof TStateNodes
+        ? ExtractEntryPayload<TStateNodes[TTarget]> extends infer TEntryPayload
+          ? [TEntryPayload] extends [undefined]
+            ? false
+            : [TEntryPayload] extends [TGuardPayload]
+              ? false
+              : true
+          : false
+        : false
+    : false
+  : false;
+
+type TransitionHasInvalidGuard<TStateNodes, TTransition> =
+  TTransition extends readonly (infer TBranch)[]
+    ? true extends GuardBranchIsInvalid<TStateNodes, TBranch>
+      ? true
+      : false
+    : GuardBranchIsInvalid<TStateNodes, TTransition>;
+
+type InvalidGuardPayload<TStateNodes> = {
+  [K in keyof TStateNodes]: TStateNodes[K] extends { on?: infer TOn }
+    ? TOn extends Record<string, unknown>
+      ? {
+          [E in keyof TOn]: TransitionHasInvalidGuard<
+            TStateNodes,
+            TOn[E]
+          > extends true
+            ? K
+            : never;
+        }[keyof TOn]
+      : never
+    : never;
+}[keyof TStateNodes];
+
+/**
+ * Chained entries (an `onSuccess`/`onError` target with an `entry`) run
+ * without a payload, so their entry must accept `undefined` as payload.
+ */
+type InvalidChainedEntryTarget<
+  TStateNodes,
+  TProp extends "onSuccess" | "onError",
+> = {
+  [K in keyof TStateNodes]: TStateNodes[K] extends Record<TProp, infer TTrans>
+    ? ExtractTargets<TTrans> extends infer TTarget
+      ? TTarget extends keyof TStateNodes
+        ? TStateNodes[TTarget] extends { entry: unknown }
+          ? undefined extends ExtractEntryPayload<TStateNodes[TTarget]>
+            ? never
+            : K
+          : never
+        : never
+      : never
+    : never;
+}[keyof TStateNodes];
+
+/**
+ * An entry on the initial state runs when the actor is created, without a
+ * payload, so it must accept `undefined` as payload.
+ */
+type InvalidInitialEntryPayload<
+  TStateNodes,
+  TInitial extends string,
+> = TInitial extends keyof TStateNodes
+  ? TStateNodes[TInitial] extends { entry: unknown }
+    ? undefined extends ExtractEntryPayload<TStateNodes[TInitial]>
+      ? never
+      : TInitial
+    : never
+  : never;
+
+type MachineConfigOk<TContext, TStates, TInitial extends string> = {
+  initial: TInitial;
+  states: TStates & ValidatedStateNodes<TContext, TStates>;
+  onActorError?: ActorErrorHandler<TContext, keyof TStates & string>;
+};
+
+type MachineConfigWithError<
+  TContext,
+  TStates,
+  TInitial extends string,
+  TMessage extends string,
+> = MachineConfigOk<TContext, TStates, TInitial> & { __error: TMessage };
+
+type ValidateChainedEntries<TContext, TStates, TInitial extends string> =
+  InvalidChainedEntryTarget<TStates, "onSuccess"> extends infer TBadSuccess
+    ? [TBadSuccess] extends [never]
+      ? InvalidChainedEntryTarget<TStates, "onError"> extends infer TBadError
+        ? [TBadError] extends [never]
+          ? MachineConfigOk<TContext, TStates, TInitial>
+          : MachineConfigWithError<
+              TContext,
+              TStates,
+              TInitial,
+              `Transition target in onError for state '${TBadError & string}' has an entry that requires a payload; chained entries run without a payload`
+            >
+        : never
+      : MachineConfigWithError<
+          TContext,
+          TStates,
+          TInitial,
+          `Transition target in onSuccess for state '${TBadSuccess & string}' has an entry that requires a payload; chained entries run without a payload`
+        >
+    : never;
+
+type ValidateInitialEntry<TContext, TStates, TInitial extends string> =
+  InvalidInitialEntryPayload<TStates, TInitial> extends infer TBadInitial
+    ? [TBadInitial] extends [never]
+      ? ValidateChainedEntries<TContext, TStates, TInitial>
+      : MachineConfigWithError<
+          TContext,
+          TStates,
+          TInitial,
+          `Initial state '${TBadInitial & string}' has an entry that requires a payload; initial entries run without a payload when the actor is created`
+        >
+    : never;
+
+type ValidateGuardPayloads<TContext, TStates, TInitial extends string> =
+  InvalidGuardPayload<TStates> extends infer TBadGuard
+    ? [TBadGuard] extends [never]
+      ? ValidateInitialEntry<TContext, TStates, TInitial>
+      : MachineConfigWithError<
+          TContext,
+          TStates,
+          TInitial,
+          `Guard payload in on for state '${TBadGuard & string}' is incompatible with its target entry payload; annotate the guard payload as a supertype of the entry payload`
+        >
+    : never;
+
+type ValidateEventTargets<TContext, TStates, TInitial extends string> =
+  InvalidEventTarget<TStates> extends infer TBadEvent
+    ? [TBadEvent] extends [never]
+      ? ValidateGuardPayloads<TContext, TStates, TInitial>
+      : MachineConfigWithError<
+          TContext,
+          TStates,
+          TInitial,
+          `Transition target in on for state '${TBadEvent & string}' must be one of defined states`
+        >
+    : never;
+
+type ValidateErrorTargets<TContext, TStates, TInitial extends string> =
+  InvalidErrorTarget<TStates> extends infer TBadError
+    ? [TBadError] extends [never]
+      ? ValidateEventTargets<TContext, TStates, TInitial>
+      : MachineConfigWithError<
+          TContext,
+          TStates,
+          TInitial,
+          `Transition target in onError for state '${TBadError & string}' must be one of defined states`
+        >
+    : never;
+
+type ValidateSuccessTargets<TContext, TStates, TInitial extends string> =
+  InvalidSuccessTarget<TStates> extends infer TBadSuccess
+    ? [TBadSuccess] extends [never]
+      ? ValidateErrorTargets<TContext, TStates, TInitial>
+      : MachineConfigWithError<
+          TContext,
+          TStates,
+          TInitial,
+          `Transition target in onSuccess for state '${TBadSuccess & string}' must be one of defined states`
+        >
+    : never;
+
 /**
  * Validates machine config - adds __error property if any entry returns wrong type.
  * This forces TypeScript to error when the config is passed to machine().
@@ -92,6 +286,12 @@ type InvalidErrorTarget<TStateNodes> = {
  * - Entry return type must have exactly the same keys as TContext (no extra, no missing)
  * - Entry return values must be assignable to TContext values (allows narrower types)
  * - Throwing functions (never return type) are always valid
+ * - Every transition target (`on`, including arrays, `onSuccess`, `onError`)
+ *   must be one of the defined states
+ * - A branch guard's annotated payload must accept its target's entry
+ *   payload (entry payload assignable to the annotation)
+ * - Entries reachable without a payload (initial state, chained
+ *   `onSuccess`/`onError` targets) must accept `undefined` as payload
  *
  * Examples:
  * - `{ stripeCustomerId: string }` → `{ stripeCustomerId: string | undefined }` ✅ (narrower value)
@@ -101,44 +301,13 @@ type InvalidErrorTarget<TStateNodes> = {
 export type ValidatedMachineConfig<TContext, TStates, TInitial extends string> =
   HasInvalidEntry<TContext, TStates> extends infer TInvalidEntry
     ? [TInvalidEntry] extends [never]
-      ? InvalidSuccessTarget<TStates> extends infer TInvalidSuccess
-        ? [TInvalidSuccess] extends [never]
-          ? InvalidErrorTarget<TStates> extends infer TInvalidError
-            ? [TInvalidError] extends [never]
-              ? {
-                  initial: TInitial;
-                  states: TStates & ValidatedStateNodes<TContext, TStates>;
-                  onActorError?: ActorErrorHandler<
-                    TContext,
-                    keyof TStates & string
-                  >;
-                }
-              : {
-                  initial: TInitial;
-                  states: TStates & ValidatedStateNodes<TContext, TStates>;
-                  onActorError?: ActorErrorHandler<
-                    TContext,
-                    keyof TStates & string
-                  >;
-                  __error: `Transition target in onError for state '${TInvalidError & string}' must be one of defined states`;
-                }
-            : never
-          : {
-              initial: TInitial;
-              states: TStates & ValidatedStateNodes<TContext, TStates>;
-              onActorError?: ActorErrorHandler<
-                TContext,
-                keyof TStates & string
-              >;
-              __error: `Transition target in onSuccess for state '${TInvalidSuccess & string}' must be one of defined states`;
-            }
-        : never
-      : {
-          initial: TInitial;
-          states: TStates & ValidatedStateNodes<TContext, TStates>;
-          onActorError?: ActorErrorHandler<TContext, keyof TStates & string>;
-          __error: `Entry in state '${TInvalidEntry & string}' must return exactly the context type`;
-        }
+      ? ValidateSuccessTargets<TContext, TStates, TInitial>
+      : MachineConfigWithError<
+          TContext,
+          TStates,
+          TInitial,
+          `Entry in state '${TInvalidEntry & string}' must return exactly the context type`
+        >
     : never;
 
 // ============================================================
@@ -172,7 +341,7 @@ export interface ActorErrorPayload<TContext, TStates extends string> {
 
 export type ActorErrorHandler<TContext, TStates extends string> = (
   payload: ActorErrorPayload<TContext, TStates>,
-) => void;
+) => void | Promise<void>;
 
 export interface TransitionBranch<
   TContext,
@@ -188,7 +357,19 @@ export interface EventTransitionBranch<
   TStates extends string,
   TPayload,
 > extends TransitionTarget<TStates> {
-  guard?: (ctx: TContext, payload: TPayload) => boolean;
+  /**
+   * Guard payload types are never inferred from the target: annotate the
+   * parameter with the concrete payload shape (usually the target entry's
+   * payload type, or the shape this branch needs when the target is a plain
+   * state). An unannotated payload is `unknown`; reading properties from it
+   * is a compile error. A concrete annotation also becomes part of the
+   * `send`/`can` payload type — see `PayloadForEvent`.
+   *
+   * Method syntax (bivariant) so a guard may annotate its payload with the
+   * concrete entry payload type even where the loose input constraint only
+   * knows the payload as `unknown`.
+   */
+  guard?(ctx: TContext, payload: TPayload): boolean;
 }
 
 export type EventTransitionDefinition<
@@ -251,15 +432,13 @@ export type StateNode<TContext, TStates extends string> =
  */
 export type InputStateNode<TContext> =
   | {
-      // biome-ignore lint/suspicious/noExplicitAny: loose input validation must accept any user payload type
-      on?: Record<string, EventTransitionDefinition<TContext, string, any>>;
+      on?: Record<string, EventTransitionDefinition<TContext, string, unknown>>;
       entry?: undefined;
       onSuccess?: undefined;
       onError?: undefined;
     }
   | {
-      // biome-ignore lint/suspicious/noExplicitAny: loose input validation must accept any user payload type
-      on?: Record<string, EventTransitionDefinition<TContext, string, any>>;
+      on?: Record<string, EventTransitionDefinition<TContext, string, unknown>>;
       // biome-ignore lint/suspicious/noExplicitAny: Need any to preserve the actual event type from user input
       entry: (ctx: TContext, event: any) => TContext | Promise<TContext>;
       onSuccess: SuccessTransitionDefinition<TContext, string>;
@@ -270,13 +449,14 @@ type EventTransitionBranchForTarget<
   TContext,
   TStateNodes,
   TTarget extends keyof TStateNodes & string,
-> = {
-  target: TTarget;
-  guard?: (
-    ctx: TContext,
-    payload: ExtractEntryPayload<TStateNodes[TTarget]>,
-  ) => boolean;
-};
+> =
+  ExtractEntryPayload<TStateNodes[TTarget]> extends infer TPayload
+    ? { target: TTarget } & ([TPayload] extends [undefined]
+        ? // Plain or payload-free entry target: the guard payload is the
+          // branch's own annotation, so allow any (see PayloadForEvent).
+          { guard?(ctx: TContext, payload: unknown): boolean }
+        : { guard?: (ctx: TContext, payload: TPayload) => boolean })
+    : never;
 
 type EventTransitionForStateNodes<TContext, TStateNodes> =
   | {
@@ -354,7 +534,7 @@ type ValidatedOnMap<TContext, TStateNodes, TOn> =
       }
     : TOn;
 
-type ValidatedStateNodes<TContext, TStateNodes> = {
+export type ValidatedStateNodes<TContext, TStateNodes> = {
   [K in keyof TStateNodes]: TStateNodes[K] extends {
     entry: infer TEntry;
   }
@@ -542,24 +722,91 @@ export type TargetStateForEvent<TStateNodes, TEvent extends string> = {
 }[keyof TStateNodes];
 
 /**
- * Extract payload type from entry function of a state
- * Uses 'any' for ctx to match any context type in the entry function
+ * Extract payload type from entry function of a state.
+ *
+ * Payload-free entries — functions taking fewer than two parameters, such
+ * as `(ctx) => ...` or `() => { throw ... }` — yield `undefined`, meaning
+ * `send` needs no payload argument for transitions into that state. Entries
+ * with a second parameter yield that parameter's type (which may itself be
+ * explicitly `undefined`).
  */
 export type ExtractEntryPayload<TStateNode> = TStateNode extends {
-  // biome-ignore lint/suspicious/noExplicitAny: Need any to match any context type
-  entry: (ctx: any, event: infer TPayload) => any;
+  entry: infer TEntry;
 }
-  ? TPayload
+  ? TEntry extends (...args: infer TArgs) => unknown
+    ? TArgs extends [unknown, infer TPayload, ...unknown[]]
+      ? TPayload
+      : undefined
+    : undefined
   : undefined;
 
 /**
- * Get payload for an event by looking at target state's entry function
+ * Extract a guard's declared payload type from one transition branch.
+ *
+ * Guards do not get their payload type inferred: an unannotated second
+ * parameter is `unknown` (accessing its properties is a compile error —
+ * annotate it, e.g. `(ctx, payload: { code: string }) => ...`). Only a
+ * concrete annotation contributes to `send`/`can` arity; `unknown`
+ * contributes `undefined`, preserving the arity the target entry alone
+ * would give. Context-only guards (one parameter) contribute `undefined`.
  */
-export type PayloadForEvent<TStateNodes, TEvent extends string> =
+type ExtractGuardPayload<TBranch> = TBranch extends { guard: infer TGuard }
+  ? TGuard extends (...args: infer TArgs) => unknown
+    ? TArgs extends [unknown, infer TPayload, ...unknown[]]
+      ? [TPayload] extends [unknown]
+        ? [unknown] extends [TPayload]
+          ? undefined
+          : TPayload
+        : TPayload
+      : undefined
+    : undefined
+  : undefined;
+
+type GuardPayloadsOfTransition<TTransition> =
+  TTransition extends readonly (infer TBranch)[]
+    ? ExtractGuardPayload<TBranch>
+    : ExtractGuardPayload<TTransition>;
+
+type GuardPayloadForEvent<TStateNodes, TEvent extends string> = {
+  [K in keyof TStateNodes]: TStateNodes[K] extends { on?: infer TOn }
+    ? TOn extends Record<string, unknown>
+      ? TEvent extends keyof TOn
+        ? GuardPayloadsOfTransition<TOn[TEvent]>
+        : never
+      : never
+    : never;
+}[keyof TStateNodes];
+
+type EntryPayloadForEvent<TStateNodes, TEvent extends string> =
   TargetStateForEvent<TStateNodes, TEvent> extends infer TTarget
     ? TTarget extends keyof TStateNodes
       ? ExtractEntryPayload<TStateNodes[TTarget]>
       : undefined
+    : undefined;
+
+type RawPayloadForEvent<TStateNodes, TEvent extends string> =
+  | EntryPayloadForEvent<TStateNodes, TEvent>
+  | GuardPayloadForEvent<TStateNodes, TEvent>;
+
+/**
+ * Get payload for an event from its targets' entry functions and its
+ * branches' concrete guard annotations.
+ *
+ * The same event name may target an entry state from one state and a plain
+ * state from another, and a guarded branch may fall back to a plain target.
+ * The `undefined` contributed by plain targets and payload-free branches is
+ * not part of the result when anything requires a payload: if an entry (or
+ * an annotated guard) requires a payload, `send` and `can` require that
+ * payload (the actor type cannot know which state is current, and the same
+ * payload is passed to every guard evaluated for the event). When nothing
+ * requires a payload, the result is exactly `undefined` and `send`/`can`
+ * take no payload argument.
+ */
+export type PayloadForEvent<TStateNodes, TEvent extends string> =
+  RawPayloadForEvent<TStateNodes, TEvent> extends infer Raw
+    ? [Exclude<Raw, undefined>] extends [never]
+      ? undefined
+      : Exclude<Raw, undefined>
     : undefined;
 
 // ============================================================
@@ -628,6 +875,20 @@ export interface Adapter<TContext, TStates extends string> {
 // ============================================================
 
 /**
+ * Arguments for `send`/`can`: a payload argument is required exactly when
+ * some target of the event has an entry requiring a payload, or some
+ * branch guard annotates a concrete payload type. Payload-free entries
+ * (fewer than two parameters, or a payload typed `undefined`) and
+ * context-only guards need no second argument.
+ */
+export type ActorSendArgs<TStateNodes, E extends string> =
+  PayloadForEvent<TStateNodes, E> extends infer TPayload
+    ? [TPayload] extends [undefined]
+      ? [event: E]
+      : [event: E, payload: TPayload]
+    : [event: E];
+
+/**
  * Actor send method - payload is required if target state has entry, otherwise no payload
  */
 export type ActorSendMethod<
@@ -636,10 +897,20 @@ export type ActorSendMethod<
   TEvents extends string,
   TStateNodes,
 > = <E extends TEvents>(
-  ...args: PayloadForEvent<TStateNodes, E & string> extends undefined
-    ? [event: E]
-    : [event: E, payload: PayloadForEvent<TStateNodes, E & string>]
+  ...args: ActorSendArgs<TStateNodes, E & string>
 ) => Promise<Actor<TContext, TStates, TEvents, TStateNodes>>;
+
+/**
+ * Actor can method - synchronously checks whether `send` with the same
+ * arguments would match a transition from the current state (evaluates
+ * guards, including payload guards when a payload is supplied). A guard
+ * that throws makes `can` throw, matching `send`.
+ */
+export type ActorCanMethod<TEvents extends string, TStateNodes> = <
+  E extends TEvents,
+>(
+  ...args: ActorSendArgs<TStateNodes, E & string>
+) => boolean;
 
 export interface Actor<
   TContext,
@@ -650,8 +921,20 @@ export interface Actor<
   readonly id: string;
   readonly state: TStates;
   readonly context: TContext;
+  /** Message of the entry error handled by the last `onError` transition, or `""`. */
+  readonly errorMessage: string;
+  /**
+   * Event names defined by the current state that are not ruled out.
+   *
+   * Guards are evaluated with the current context and an `undefined`
+   * payload: an unguarded branch always lists its event, a context-only
+   * guard returning `false` rules the event out, and a guard that throws
+   * or needs the payload may still list it. Use `can(event, payload?)` for
+   * an exact answer with a concrete payload.
+   */
   readonly nextEvents: TEvents[];
   send: ActorSendMethod<TContext, TStates, TEvents, TStateNodes>;
+  can: ActorCanMethod<TEvents, TStateNodes>;
 }
 
 // ============================================================
