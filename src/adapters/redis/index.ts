@@ -1,6 +1,7 @@
 import {
   ActorAlreadyExistsError,
   ActorConflictError,
+  AdapterConfigError,
   InvalidSnapshotError,
 } from "@/errors.js";
 import type { BoundMachine, MachineDefinition, Snapshot } from "@/types.js";
@@ -12,31 +13,23 @@ import { BoundMachineImpl } from "../bound-machine.js";
 
 /**
  * Minimal Redis client interface for testability and flexibility.
- * Compatible with the official `redis` package v4+.
+ * Compatible with the official `redis` package v4+ (`client.eval(script,
+ * { keys, arguments })`).
  *
- * `eval` (preferred) and `watch`/`multi` (fallback) are used for atomic
- * compare-and-swap saves and are optional only for backwards compatibility
- * with minimal clients — without them the adapter falls back to a
- * non-atomic check-then-set, which still detects stale writes that are
- * already visible when the save starts, but cannot prevent two truly
- * simultaneous writes from both passing the check.
+ * `eval` is required for every write: creation is a Lua create-if-absent
+ * and saves are a Lua compare-and-swap, so the check and the write are
+ * atomic on the server. There is deliberately no non-atomic fallback —
+ * no GET/SET check-then-set, and no WATCH/MULTI (unsafe on a connection
+ * shared with other code, which would corrupt the transaction state).
+ * A get/set-only client loads snapshots fine but rejects writes with
+ * `AdapterConfigError` before anything is written.
  */
 export interface RedisClientLike {
   get(key: string): Promise<string | null>;
-  set(
-    key: string,
-    value: string,
-    options?: { NX?: boolean; XX?: boolean },
-  ): Promise<unknown>;
-  eval?(
+  eval(
     script: string,
     options: { keys: string[]; arguments: string[] },
   ): Promise<unknown>;
-  watch?(...keys: string[]): Promise<unknown>;
-  unwatch?(...keys: string[]): Promise<unknown>;
-  multi?(): {
-    set(key: string, value: string): { exec(): Promise<unknown> };
-  };
 }
 
 // ============================================================
@@ -100,23 +93,43 @@ function parseStoredVersion(id: string, value: unknown): number {
   if (value === undefined || value === null) {
     return 0;
   }
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-    throw invalidSnapshot(id, "version must be a non-negative integer");
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw invalidSnapshot(id, "version must be a non-negative safe integer");
   }
   return value;
 }
 
-function storedVersion(id: string, raw: string): number {
-  let data: unknown;
-  try {
-    data = JSON.parse(raw);
-  } catch {
-    throw invalidSnapshot(id, "value is not valid JSON");
+/**
+ * The version a `save` writes: the snapshot's version is the *new* stored
+ * version, so it must be at least 1 (version 0 is the freshly-created
+ * state and has no predecessor to compare-and-swap against — saving it
+ * would reset/overwrite without a version bump). A legacy snapshot with
+ * no version at all is treated as the successor of version 0, which
+ * upgrades a pre-version stored snapshot exactly once.
+ */
+function versionToWrite(id: string, version: number | undefined): number {
+  if (version === undefined) {
+    return 1;
   }
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    throw invalidSnapshot(id, "value must be a JSON object");
+  if (!Number.isSafeInteger(version) || version < 0) {
+    throw new TypeError(
+      `Snapshot version for actor "${id}" must be a non-negative safe integer`,
+    );
   }
-  return parseStoredVersion(id, (data as { version?: unknown }).version);
+  if (version === 0) {
+    throw new ActorConflictError(id);
+  }
+  return version;
+}
+
+function assertAtomicClient(client: RedisClientLike): void {
+  if (typeof client.eval !== "function") {
+    throw new AdapterConfigError(
+      "Redis client must support eval() (Lua scripting) for atomic creates " +
+        "and compare-and-swap saves; get/set-only clients cannot be used for " +
+        "writes because they would silently overwrite concurrent actors.",
+    );
+  }
 }
 
 function toIsoString(field: string, value: Date): string {
@@ -199,12 +212,22 @@ function serializeSnapshot<TContext, TStates extends string>(
   return JSON.stringify(serialized);
 }
 
+const CREATE_SCRIPT = `
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+redis.call('SET', KEYS[1], ARGV[1])
+return 'OK'
+`;
+
+// Returns 'OK' on a successful swap, -1 when the key is missing, -2 when
+// the stored value is not a snapshot object, or the stored version.
 const COMPARE_AND_SWAP_SCRIPT = `
 local current = redis.call('GET', KEYS[1])
 if current == false then return -1 end
-local decoded = cjson.decode(current)
+local ok, decoded = pcall(cjson.decode, current)
+if not ok or type(decoded) ~= 'table' then return -2 end
 local version = decoded['version']
 if version == nil then version = 0 end
+if type(version) ~= 'number' then return -2 end
 if version ~= tonumber(ARGV[1]) then return version end
 redis.call('SET', KEYS[1], ARGV[2])
 return 'OK'
@@ -218,12 +241,13 @@ return 'OK'
  * Redis adapter that implements the Adapter interface.
  * Stores snapshots as JSON strings in Redis.
  *
- * Concurrency: creating uses `SET NX` (atomic create-if-absent, duplicate
- * ids raise `ActorAlreadyExistsError`). Saving a versioned snapshot uses
- * an atomic Lua compare-and-swap on the stored version, so a stale actor
- * raises `ActorConflictError` instead of overwriting newer state.
- * Snapshots without a version (legacy direct `save` calls) are written
- * unconditionally, as before.
+ * Concurrency: every write is a single atomic Lua script executed via
+ * `eval`. Creation is create-if-absent (duplicate ids raise
+ * `ActorAlreadyExistsError`); saving is a compare-and-swap on the stored
+ * version (`ActorConflictError` for stale writers). Operational errors
+ * from the client propagate unchanged — there is no non-atomic fallback.
+ * `save` expects the successor version (at least 1; see
+ * `versionToWrite`), so stale writers never overwrite newer state.
  */
 export class RedisAdapter<TContext, TStates extends string> {
   private readonly client: RedisClientLike;
@@ -293,6 +317,7 @@ export class RedisAdapter<TContext, TStates extends string> {
     state: TStates,
     context: TContext,
   ): Promise<Snapshot<TContext, TStates>> {
+    assertAtomicClient(this.client);
     const now = new Date();
 
     const snapshot: Snapshot<TContext, TStates> = {
@@ -306,109 +331,49 @@ export class RedisAdapter<TContext, TStates extends string> {
     };
 
     const serialized = serializeSnapshot(snapshot);
-    const result = await this.client.set(id, serialized, { NX: true });
-    if (result === null || result === 0 || result === false) {
+    const result = await this.client.eval(CREATE_SCRIPT, {
+      keys: [id],
+      arguments: [serialized],
+    });
+    if (result === 0) {
       throw new ActorAlreadyExistsError(id);
+    }
+    if (result !== "OK") {
+      throw new Error(
+        `Unexpected Redis reply while creating actor "${id}": ${String(result)}`,
+      );
     }
 
     return snapshot;
   }
 
   async save(snapshot: Snapshot<TContext, TStates>): Promise<void> {
-    const serialized = serializeSnapshot(snapshot);
+    assertAtomicClient(this.client);
+    const newVersion = versionToWrite(snapshot.id, snapshot.version);
+    const expectedVersion = newVersion - 1;
+    const serialized = serializeSnapshot({ ...snapshot, version: newVersion });
 
-    // Legacy direct saves (no version, or the freshly-created version 0)
-    // keep the previous unconditional behaviour.
-    if (snapshot.version === undefined || snapshot.version === 0) {
-      await this.client.set(snapshot.id, serialized);
+    const result = await this.client.eval(COMPARE_AND_SWAP_SCRIPT, {
+      keys: [snapshot.id],
+      arguments: [String(expectedVersion), serialized],
+    });
+    if (result === "OK") {
       return;
     }
-
-    const expectedVersion = snapshot.version - 1;
-
-    if (
-      await this.tryCompareAndSwap(snapshot.id, expectedVersion, serialized)
-    ) {
-      return;
+    if (result === -2) {
+      throw invalidSnapshot(
+        snapshot.id,
+        "stored value is not a valid snapshot object",
+      );
     }
-
-    // tryCompareAndSwap returns false only when it did not run at all
-    // (client without eval/watch support); check-then-set is the fallback.
-    const current = await this.client.get(snapshot.id);
-    if (current === null) {
-      throw new ActorConflictError(snapshot.id, expectedVersion);
+    if (typeof result === "number") {
+      throw new ActorConflictError(
+        snapshot.id,
+        expectedVersion,
+        result === -1 ? undefined : result,
+      );
     }
-    const actualVersion = storedVersion(snapshot.id, current);
-    if (actualVersion !== expectedVersion) {
-      throw new ActorConflictError(snapshot.id, expectedVersion, actualVersion);
-    }
-    await this.client.set(snapshot.id, serialized);
-  }
-
-  /**
-   * Attempt an atomic compare-and-swap. Returns true when the CAS path
-   * ran (successfully, or by throwing `ActorConflictError`), and false
-   * when the client offers no atomic primitive so the caller should fall
-   * back to check-then-set.
-   */
-  private async tryCompareAndSwap(
-    id: string,
-    expectedVersion: number,
-    serialized: string,
-  ): Promise<boolean> {
-    if (typeof this.client.eval === "function") {
-      let result: unknown;
-      try {
-        result = await this.client.eval(COMPARE_AND_SWAP_SCRIPT, {
-          keys: [id],
-          arguments: [String(expectedVersion), serialized],
-        });
-      } catch {
-        return false;
-      }
-      if (result === "OK") {
-        return true;
-      }
-      if (typeof result === "number") {
-        throw new ActorConflictError(
-          id,
-          expectedVersion,
-          result === -1 ? undefined : result,
-        );
-      }
-      throw new ActorConflictError(id, expectedVersion);
-    }
-
-    if (
-      typeof this.client.watch === "function" &&
-      typeof this.client.multi === "function"
-    ) {
-      try {
-        await this.client.watch(id);
-        const current = await this.client.get(id);
-        if (current === null) {
-          await this.client.unwatch?.(id);
-          throw new ActorConflictError(id, expectedVersion);
-        }
-        const actualVersion = storedVersion(id, current);
-        if (actualVersion !== expectedVersion) {
-          await this.client.unwatch?.(id);
-          throw new ActorConflictError(id, expectedVersion, actualVersion);
-        }
-        const execResult = await this.client.multi().set(id, serialized).exec();
-        if (execResult === null) {
-          throw new ActorConflictError(id, expectedVersion);
-        }
-        return true;
-      } catch (error) {
-        if (error instanceof ActorConflictError) {
-          throw error;
-        }
-        return false;
-      }
-    }
-
-    return false;
+    throw new ActorConflictError(snapshot.id, expectedVersion);
   }
 }
 
@@ -420,9 +385,10 @@ export class RedisAdapter<TContext, TStates extends string> {
  * Binds a machine definition to a Redis client, creating a BoundMachine
  * that can create, load, and persist actors.
  *
- * Creation is atomic (`SET NX`); versioned saves are atomic
- * compare-and-swaps, so concurrent writers get `ActorConflictError`
- * instead of silently overwriting each other.
+ * Creation is an atomic Lua create-if-absent and saves are atomic Lua
+ * compare-and-swaps (the client must support `eval`), so concurrent
+ * writers get `ActorConflictError` instead of silently overwriting each
+ * other.
  *
  * @param machineDefinition - The machine definition created by machine()
  * @param config - Redis configuration with client instance
