@@ -74,9 +74,13 @@
     "yalc": "1.0.0-pre.53"
   },
   "peerDependencies": {
+    "drizzle-orm": ">=0.45.0",
     "redis": ">=4.0.0"
   },
   "peerDependenciesMeta": {
+    "drizzle-orm": {
+      "optional": true
+    },
     "redis": {
       "optional": true
     }
