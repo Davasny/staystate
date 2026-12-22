@@ -588,8 +588,10 @@ describe("Actor", () => {
       expect(actor.nextEvents).toEqual(["start"]);
     });
 
-    it("returns only guarded events available from current context", () => {
+    it("lists guarded events structurally without evaluating guards; can() filters", () => {
       type GuardedContext = { enabled: boolean };
+
+      const activateGuard = vi.fn((ctx: GuardedContext) => ctx.enabled);
 
       const guardedMachine = machine<GuardedContext>().define({
         initial: "idle",
@@ -598,7 +600,7 @@ describe("Actor", () => {
             on: {
               activate: [
                 {
-                  guard: (ctx) => ctx.enabled,
+                  guard: activateGuard,
                   target: "active",
                 },
               ],
@@ -636,8 +638,127 @@ describe("Actor", () => {
         mockAdapter as Adapter<GuardedContext, "idle" | "active" | "disabled">,
       );
 
-      expect(disabledActor.nextEvents).toEqual(["disable"]);
+      // Construction is structural: guards are never called to build it.
+      expect(activateGuard).not.toHaveBeenCalled();
+      expect(disabledActor.nextEvents).toEqual(["activate", "disable"]);
       expect(enabledActor.nextEvents).toEqual(["activate", "disable"]);
+      expect(activateGuard).not.toHaveBeenCalled();
+
+      // can() is the precise, guard-evaluating check.
+      expect(disabledActor.can("activate")).toBe(false);
+      expect(enabledActor.can("activate")).toBe(true);
+      expect(disabledActor.can("disable")).toBe(true);
+    });
+
+    it("does not hide payload guards with default or optional payloads", () => {
+      type Ctx = { enabled: boolean };
+
+      const defaultedGuard = vi.fn(
+        (_ctx: Ctx, payload: { code: string } = { code: "go" }) =>
+          payload.code === "go",
+      );
+      const optionalGuard = vi.fn(
+        (_ctx: Ctx, payload: { code: string }) => payload?.code === "go",
+      );
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            on: {
+              defaulted: [{ guard: defaultedGuard, target: "active" }],
+              optional: [{ guard: optionalGuard, target: "active" }],
+            },
+          },
+          active: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "test-next-events-payload",
+          state: "idle",
+          errorMessage: "",
+          context: { enabled: true },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "active">,
+      );
+
+      // Evaluating these guards with `undefined` at construction would
+      // hide `optional` (false) and misjudge `defaulted`; neither runs.
+      expect(defaultedGuard).not.toHaveBeenCalled();
+      expect(optionalGuard).not.toHaveBeenCalled();
+      expect(actor.nextEvents).toEqual(["defaulted", "optional"]);
+
+      // The type system treats a defaulted guard payload as optional, so
+      // `can` needs no payload; at runtime the default applies (also when
+      // `undefined` is passed explicitly).
+      const canDefaulted = actor.can as unknown as (
+        event: "defaulted",
+        payload?: { code: string },
+      ) => boolean;
+      expect(canDefaulted("defaulted")).toBe(true);
+      expect(canDefaulted("defaulted", undefined)).toBe(true);
+      expect(canDefaulted("defaulted", { code: "go" })).toBe(true);
+      expect(canDefaulted("defaulted", { code: "no" })).toBe(false);
+      expect(actor.can("optional", { code: "go" })).toBe(true);
+      expect(actor.can("optional", { code: "no" })).toBe(false);
+    });
+
+    it("freezes nextEvents at runtime", () => {
+      const actor = createActorFromSnapshot(
+        {
+          id: "test-next-events-frozen",
+          state: "idle",
+          errorMessage: "",
+          context: { count: 0 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        simpleMachine,
+        mockAdapter as Adapter<SimpleContext, "idle" | "running">,
+      );
+
+      expect(Object.isFrozen(actor.nextEvents)).toBe(true);
+      expect(() => (actor.nextEvents as string[]).push("stop")).toThrow(
+        TypeError,
+      );
+      expect(actor.nextEvents).toEqual(["start"]);
+    });
+
+    it("omits empty event names from nextEvents", () => {
+      type Ctx = { n: number };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            on: {
+              "": { target: "done" },
+              go: { target: "done" },
+            },
+          },
+          done: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "test-next-events-empty-name",
+          state: "idle",
+          errorMessage: "",
+          context: { n: 0 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "done">,
+      );
+
+      expect(actor.nextEvents).toEqual(["go"]);
     });
 
     it("includes payload-required events by name", () => {
@@ -1023,7 +1144,7 @@ describe("Actor", () => {
       ]);
     });
 
-    it("cuts off entry cycles instead of looping forever", async () => {
+    it("rejects the first repeated automatic entry state before repeating save or entry", async () => {
       type Ctx = { n: number };
       let calls = 0;
 
@@ -1062,10 +1183,85 @@ describe("Actor", () => {
       );
 
       await expect(actor.send("go")).rejects.toThrow(
-        /Entry chain exceeded 100 steps/,
+        /Entry chain repeated state "a"/,
       );
-      // The cycle guard fires before the 101st entry (and its save) runs.
-      expect(calls).toBe(100);
+      // a and b each ran (and were write-ahead saved) exactly once; the
+      // repeat of "a" is rejected before its save or entry runs again.
+      expect(calls).toBe(2);
+      expect(savedSnapshots.map((s) => s.state)).toEqual(["a", "b"]);
+    });
+
+    it("rejects an automatic self-loop before repeating its entry side effect", async () => {
+      type Ctx = { payments: number };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { pay: { target: "charging" } } },
+          charging: {
+            entry: (ctx) => ({ payments: ctx.payments + 1 }),
+            onSuccess: { target: "charging" },
+          },
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "chain-self-loop",
+          state: "idle",
+          errorMessage: "",
+          context: { payments: 0 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "charging">,
+      );
+
+      await expect(actor.send("pay")).rejects.toThrow(
+        /Entry chain repeated state "charging"/,
+      );
+      // The payment entry ran once, not up to the 100-step cap.
+      expect(savedSnapshots.map((s) => s.state)).toEqual(["charging"]);
+    });
+
+    it("still runs explicit event self-transitions once per send", async () => {
+      type Ctx = { calls: number; done: boolean };
+
+      const m = machine<Ctx>().define({
+        initial: "counting",
+        states: {
+          counting: {
+            entry: (ctx) => ({ ...ctx, calls: ctx.calls + 1 }),
+            on: { ping: { target: "counting" } },
+            onSuccess: [{ guard: (ctx) => ctx.done, target: "done" }],
+          },
+          done: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "chain-explicit-self",
+          state: "counting",
+          errorMessage: "",
+          context: { calls: 0, done: false },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "counting" | "done">,
+      );
+
+      expect(actor.can("ping")).toBe(true);
+
+      const first = await actor.send("ping");
+      expect(first.state).toBe("counting");
+      expect(first.context.calls).toBe(1);
+
+      const second = await first.send("ping");
+      expect(second.state).toBe("counting");
+      expect(second.context.calls).toBe(2);
     });
 
     it("runInitialEntry runs the initial payload-free entry and chains", async () => {
@@ -1231,6 +1427,134 @@ describe("Actor", () => {
       expect(result.state).toBe("done");
       expect(result.context.count).toBe(1);
     });
+
+    it("preserves cycles and supported values in cyclic payload clones", async () => {
+      type Ctx = {
+        label: string;
+        cyclic: boolean;
+        whenIsDate: boolean;
+        cloned: boolean;
+        mapSize: number;
+        setHas: boolean;
+      };
+      type Payload = {
+        label: string;
+        when: Date;
+        lookup: Map<string, number>;
+        tags: Set<string>;
+        self?: Payload;
+      };
+
+      const when = new Date("2024-01-01T00:00:00.000Z");
+      const lookup = new Map([["k", 42]]);
+      const tags = new Set(["a"]);
+      const payload: Payload = { label: "x", when, lookup, tags };
+      payload.self = payload;
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { go: { target: "working" } } },
+          working: {
+            entry: (_ctx, event: Payload) => ({
+              label: event.label,
+              cyclic: event.self === event,
+              whenIsDate:
+                event.when instanceof Date &&
+                event.when.getTime() === when.getTime(),
+              cloned:
+                event.when !== when &&
+                event.lookup !== lookup &&
+                event.tags !== tags,
+              mapSize: event.lookup.get("k") ?? -1,
+              setHas: event.tags.has("a"),
+            }),
+            onSuccess: { target: "done" },
+          },
+          done: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "iso-cycle",
+          state: "idle",
+          errorMessage: "",
+          context: {
+            label: "",
+            cyclic: false,
+            whenIsDate: false,
+            cloned: false,
+            mapSize: 0,
+            setHas: false,
+          },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "working" | "done">,
+      );
+
+      const result = await actor.send("go", payload);
+
+      expect(result.context).toEqual({
+        label: "x",
+        cyclic: true,
+        whenIsDate: true,
+        cloned: true,
+        mapSize: 42,
+        setHas: true,
+      });
+      expect(payload.self).toBe(payload);
+    });
+
+    it("clones __proto__ payload keys as own data without corrupting prototypes", async () => {
+      type Ctx = { hasOwn: boolean; protoClean: boolean; label: string };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { go: { target: "working" } } },
+          working: {
+            entry: (_ctx, event: Record<string, unknown>) => ({
+              hasOwn: Object.hasOwn(event, "__proto__"),
+              protoClean:
+                Object.getPrototypeOf(event) === Object.prototype &&
+                ({} as Record<string, unknown>).polluted === undefined,
+              label: String(event.label ?? ""),
+            }),
+            onSuccess: { target: "done" },
+          },
+          done: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "iso-proto",
+          state: "idle",
+          errorMessage: "",
+          context: { hasOwn: false, protoClean: false, label: "" },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "working" | "done">,
+      );
+
+      const payload = JSON.parse(
+        '{"__proto__":{"polluted":true},"label":"safe"}',
+      ) as Record<string, unknown>;
+
+      const result = await actor.send("go", payload);
+
+      expect(result.context).toEqual({
+        hasOwn: true,
+        protoClean: true,
+        label: "safe",
+      });
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    });
   });
 
   describe("Guard failures vs entry failures, observers, can(), errorMessage", () => {
@@ -1380,10 +1704,10 @@ describe("Actor", () => {
       expect(enabled.can("activate", { code: "no" })).toBe(false);
       expect(disabled.can("activate", { code: "go" })).toBe(false);
       expect(disabled.can("plain")).toBe(true);
-      // nextEvents evaluates guards with an undefined payload: the enabled
-      // guard throws (listed), the disabled one short-circuits to false.
+      // nextEvents is structural (guarded events stay listed); can() above
+      // is the precise filter for both contexts.
       expect(enabled.nextEvents).toEqual(["activate", "plain"]);
-      expect(disabled.nextEvents).toEqual(["plain"]);
+      expect(disabled.nextEvents).toEqual(["activate", "plain"]);
       // can() performs no persistence
       expect(mockAdapter.save).not.toHaveBeenCalled();
 
@@ -1392,7 +1716,7 @@ describe("Actor", () => {
       expect(sent.can("activate", { code: "go" })).toBe(false);
     });
 
-    it("nextEvents excludes context-only guards that return false", () => {
+    it("nextEvents lists context-only guarded events structurally; can() excludes false guards", () => {
       type Ctx = { enabled: boolean };
 
       const m = machine<Ctx>().define({
@@ -1425,8 +1749,53 @@ describe("Actor", () => {
         mockAdapter as Adapter<Ctx, "idle" | "done">,
       );
 
-      expect(actor.nextEvents).toEqual([]);
+      expect(actor.nextEvents).toEqual(["go"]);
       expect(actor.can("go")).toBe(false);
+    });
+
+    it("treats inherited event names as unhandled, but honours own toString events", async () => {
+      type Ctx = { n: number };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { start: { target: "running" } } },
+          running: {
+            on: {
+              toString: { target: "idle" },
+              constructor: { target: "idle" },
+            },
+          },
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "inherited-1",
+          state: "idle",
+          errorMessage: "",
+          context: { n: 0 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "running">,
+      );
+
+      // `toString`/`constructor` are known events (handled in `running`)
+      // but only inherited from Object.prototype on `idle`'s `on` map.
+      expect(actor.can("toString")).toBe(false);
+      expect(actor.can("constructor")).toBe(false);
+      expect(await actor.send("toString")).toBe(actor);
+      expect(await actor.send("constructor")).toBe(actor);
+      expect(mockAdapter.save).not.toHaveBeenCalled();
+
+      const running = await actor.send("start");
+      expect(running.can("toString")).toBe(true);
+      expect((await running.send("toString")).state).toBe("idle");
+
+      const runningAgain = await actor.send("start");
+      expect((await runningAgain.send("constructor")).state).toBe("idle");
     });
 
     it("rejects snapshots whose state is not in the machine", () => {

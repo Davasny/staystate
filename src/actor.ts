@@ -21,9 +21,9 @@ type RuntimeStateConfig<TContext> = {
 /**
  * Maximum number of entry executions chained inside a single `send` (or a
  * single initial-entry run at creation). Chained entries are how
- * `onSuccess`/`onError` targets continue executing, so a configuration that
- * loops forever without an external event is cut off here instead of
- * spinning indefinitely.
+ * `onSuccess`/`onError` targets continue executing. A repeated entry state
+ * is rejected earlier (see `executeChain`); this cap remains as the backstop
+ * for very long chains through distinct states.
  */
 const MAX_ENTRY_CHAIN_STEPS = 100;
 
@@ -32,36 +32,81 @@ const MAX_ENTRY_CHAIN_STEPS = 100;
  * guards, entries, observers, and callers holding an actor cannot mutate
  * each other's context. Non-plain values (class instances, functions) are
  * passed by reference — persisted contexts are plain data by construction.
+ *
+ * Cycles and shared references are preserved within one clone (via `seen`)
+ * instead of recursing forever, and keys such as `__proto__` are defined as
+ * own data properties so cloning cannot corrupt the clone's prototype.
  */
-function cloneValue<T>(value: T): T {
+function cloneValue<T>(
+  value: T,
+  seen: WeakMap<object, unknown> = new WeakMap(),
+): T {
   if (value === null || typeof value !== "object") {
     return value;
   }
+  if (seen.has(value)) {
+    return seen.get(value) as T;
+  }
   if (value instanceof Date) {
-    return new Date(value.getTime()) as T;
+    const cloned = new Date(value.getTime());
+    seen.set(value, cloned);
+    return cloned as T;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => cloneValue(item)) as T;
+    const cloned: unknown[] = new Array(value.length);
+    seen.set(value, cloned);
+    for (let index = 0; index < value.length; index += 1) {
+      if (index in value) {
+        cloned[index] = cloneValue(value[index], seen);
+      }
+    }
+    return cloned as T;
   }
   if (value instanceof Map) {
-    return new Map(
-      [...value.entries()].map(([k, v]) => [cloneValue(k), cloneValue(v)]),
-    ) as T;
+    const cloned = new Map<unknown, unknown>();
+    seen.set(value, cloned);
+    for (const [key, entryValue] of value.entries()) {
+      cloned.set(cloneValue(key, seen), cloneValue(entryValue, seen));
+    }
+    return cloned as T;
   }
   if (value instanceof Set) {
-    return new Set([...value.values()].map((item) => cloneValue(item))) as T;
+    const cloned = new Set<unknown>();
+    seen.set(value, cloned);
+    for (const item of value.values()) {
+      cloned.add(cloneValue(item, seen));
+    }
+    return cloned as T;
   }
   const prototype: unknown = Object.getPrototypeOf(value);
   if (prototype === Object.prototype || prototype === null) {
-    const result: Record<string, unknown> = {};
+    const cloned: Record<string, unknown> = Object.create(prototype);
+    seen.set(value, cloned);
     for (const [key, entryValue] of Object.entries(
       value as Record<string, unknown>,
     )) {
-      result[key] = cloneValue(entryValue);
+      Object.defineProperty(cloned, key, {
+        value: cloneValue(entryValue, seen),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
-    return result as T;
+    return cloned as T;
   }
   return value;
+}
+
+/**
+ * Own-property lookup for configured states/events. Inherited members
+ * (`toString`, `constructor`, …) are not configured entries, so an event
+ * that is merely inherited is unhandled rather than a transition.
+ */
+function getOwn<T>(record: object | undefined, key: string): T | undefined {
+  if (!record || !Object.hasOwn(record, key)) {
+    return undefined;
+  }
+  return (record as Record<string, T>)[key];
 }
 
 function normalizeTransition<TContext, TPayload = undefined, TError = never>(
@@ -113,46 +158,31 @@ function resolveTransition<TContext, TPayload = undefined, TError = never>(
 }
 
 /**
- * `nextEvents` semantics: an event is listed when at least one branch is
- * unguarded, its guard returns true for the current context (evaluated with
- * an `undefined` payload), or its guard throws (it may need a payload).
- * Guards are never classified by inspecting the function — `can()` with a
- * concrete payload gives the exact answer.
+ * `nextEvents` is structural: the non-empty event names configured on the
+ * current state, without evaluating any guard. Guards are written for a
+ * concrete payload, so evaluating them here with `undefined` would hide
+ * valid payload events (optional-chaining guards return false, defaulted
+ * payloads behave differently); `can(event, payload?)` is the precise
+ * check. The result is frozen so callers cannot mutate an actor's events.
  */
 function getNextEvents<TContext, TEvents extends string>(
   states: Record<string, RuntimeStateConfig<TContext>>,
   currentState: string,
-  context: TContext,
 ): TEvents[] {
-  const currentStateConfig = states[currentState];
+  const currentStateConfig = getOwn<RuntimeStateConfig<TContext>>(
+    states,
+    currentState,
+  );
 
   if (!currentStateConfig?.on) {
-    return [];
+    return Object.freeze([]) as unknown as TEvents[];
   }
 
-  const nextEvents: TEvents[] = [];
+  const nextEvents = Object.keys(currentStateConfig.on).filter(
+    (event) => event.length > 0,
+  ) as TEvents[];
 
-  for (const [event, transition] of Object.entries(currentStateConfig.on)) {
-    const branches = normalizeTransition(transition);
-
-    const isAvailable = branches.some((branch) => {
-      if (!branch.guard) {
-        return true;
-      }
-
-      try {
-        return callGuard(branch.guard, context, undefined);
-      } catch {
-        return true;
-      }
-    });
-
-    if (isAvailable) {
-      nextEvents.push(event as TEvents);
-    }
-  }
-
-  return nextEvents;
+  return Object.freeze(nextEvents) as unknown as TEvents[];
 }
 
 /**
@@ -255,7 +285,6 @@ class ActorImpl<
         RuntimeStateConfig<TContext>
       >,
       this.state,
-      this.snapshot.context,
     );
   }
 
@@ -278,7 +307,13 @@ class ActorImpl<
     ...args: ActorSendArgs<TStateNodes, E & string>
   ): boolean => {
     const [event, payload] = args as [E, unknown];
-    const transition = this.states[this.state]?.on?.[event as string];
+    const on = getOwn<RuntimeStateConfig<TContext>>(
+      this.states,
+      this.state,
+    )?.on;
+    const transition = getOwn<
+      EventTransitionDefinition<TContext, string, unknown>
+    >(on, event as string);
     if (!transition) {
       return false;
     }
@@ -293,11 +328,18 @@ class ActorImpl<
     ...args: ActorSendArgs<TStateNodes, E & string>
   ): Promise<ActorInterface<TContext, TStates, TEvents, TStateNodes>> => {
     const [event, payload] = args as unknown as [E, unknown];
-    const currentStateConfig = this.states[this.state];
+    const on = getOwn<RuntimeStateConfig<TContext>>(
+      this.states,
+      this.state,
+    )?.on;
 
-    // Check if event is handled in current state. Guard exceptions
-    // propagate: they are not entry failures and nothing is persisted yet.
-    const transition = currentStateConfig?.on?.[event as string];
+    // Check if event is handled in current state (own keys only, so an
+    // inherited event name such as "toString" is unhandled). Guard
+    // exceptions propagate: they are not entry failures and nothing is
+    // persisted yet.
+    const transition = getOwn<
+      EventTransitionDefinition<TContext, string, unknown>
+    >(on, event as string);
     const targetTransition = resolveTransition(
       transition,
       this.snapshot.context,
@@ -315,7 +357,7 @@ class ActorImpl<
   async runInitialEntry(): Promise<
     ActorInterface<TContext, TStates, TEvents, TStateNodes>
   > {
-    if (!this.states[this.state]?.entry) {
+    if (!getOwn<RuntimeStateConfig<TContext>>(this.states, this.state)?.entry) {
       return this;
     }
 
@@ -338,6 +380,13 @@ class ActorImpl<
    * exceptions from `onSuccess` guards are separate and propagate without
    * triggering `onError`/`onActorError`. If no `onSuccess` branch matches,
    * the actor rests in the entry state (its entry has run exactly once).
+   *
+   * Automatic chaining (`onSuccess`/`onError`) may enter each entry state
+   * at most once per chain: the first repeat is rejected before its
+   * write-ahead save or entry runs again, so a looping configuration
+   * cannot repeat side effects (e.g. a payment) up to the step cap. An
+   * explicit event in a later `send` starts a fresh chain, so explicit
+   * self-transitions still re-run the entry once per `send`.
    */
   private async executeChain(
     target: string,
@@ -349,9 +398,13 @@ class ActorImpl<
     let currentTarget = target;
     let currentPayload = cloneValue(payload);
     let entrySteps = 0;
+    const visitedEntryStates = new Set<string>();
 
     for (;;) {
-      const targetConfig = this.states[currentTarget];
+      const targetConfig = getOwn<RuntimeStateConfig<TContext>>(
+        this.states,
+        currentTarget,
+      );
       if (!targetConfig) {
         throw new MachineDefinitionError(
           `Transition targets unknown state "${currentTarget}"`,
@@ -361,6 +414,15 @@ class ActorImpl<
       if (!targetConfig.entry) {
         break;
       }
+
+      // Reject the first repeated automatic entry before repeating its
+      // write-ahead save or entry side effects.
+      if (visitedEntryStates.has(currentTarget)) {
+        throw new MachineDefinitionError(
+          `Entry chain repeated state "${currentTarget}" without an external event; refusing to repeat its save and entry`,
+        );
+      }
+      visitedEntryStates.add(currentTarget);
 
       entrySteps += 1;
       if (entrySteps > MAX_ENTRY_CHAIN_STEPS) {
