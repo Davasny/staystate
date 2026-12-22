@@ -35,7 +35,9 @@ jobs:
         run: npm install -g npm@12.0.2
 
       - name: Validate version
-        run: node .github/scripts/validate-version.cjs ${{ inputs.version }}
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node .github/scripts/validate-version.cjs "$VERSION"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -47,10 +49,15 @@ jobs:
         run: pnpm test
 
       - name: Bump version
-        run: npm version ${{ inputs.version }} --no-git-tag-version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: npm version "$VERSION" --no-git-tag-version
 
       - name: Build
         run: pnpm build
+
+      - name: Smoke-test built package
+        run: pnpm test:package
 
       - name: Get last stable tag
         id: last_stable
@@ -74,18 +81,22 @@ jobs:
           GITHUB_REPO: ${{ github.repository }}
 
       - name: Commit and tag
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add package.json
-          git commit -m "chore(release): v${{ inputs.version }}"
-          git tag "v${{ inputs.version }}"
-          git push --follow-tags
+          git commit -m "chore(release): v$VERSION"
+          git tag "v$VERSION"
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME" "refs/tags/v$VERSION"
 
       - name: Determine prerelease
         id: prerelease
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ inputs.version }}" == *"-rc"* ]]; then
+          if [ "$(node .github/scripts/validate-version.cjs --classify "$VERSION")" = "true" ]; then
             echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
             echo "npm_tag=next" >> "$GITHUB_OUTPUT"
           else
@@ -102,4 +113,6 @@ jobs:
           prerelease: ${{ steps.prerelease.outputs.is_prerelease == 'true' }}
 
       - name: Publish to npm
-        run: npm publish --access public --provenance --tag ${{ steps.prerelease.outputs.npm_tag }}
+        env:
+          NPM_TAG: ${{ steps.prerelease.outputs.npm_tag }}
+        run: npm publish --access public --provenance --tag "$NPM_TAG"
