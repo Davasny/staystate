@@ -16,7 +16,7 @@ TypeScript state machines with built-in persistence.
 
 State machines are great for modeling complex workflows. But persisting them usually means gluing together a state machine library, a database layer, and custom sync logic.
 
-machin handles both. Define your machine, pick a storage adapter, and your state transitions are automatically persisted. No manual saves, no sync bugs.
+machin handles both. Define your machine, pick a storage adapter, and your state transitions are automatically persisted. No manual saves.
 
 ## Features
 
@@ -149,13 +149,15 @@ const paymentMachine = machine<PaymentContext>().define({
 
 ### Recovering from an interrupted entry
 
-If the process dies while an entry is running, the write-ahead save has already persisted the entering state with the pre-entry context, and the actor rests there. Reloading does not re-run the entry; recover by sending an explicit event defined on the entering state, e.g. one that re-enters it:
+If the process dies while an entry is running, the write-ahead save has already persisted the entering state with the pre-entry context, and the actor rests there. Reloading does not re-run the entry. Seeing an actor in the entering state (e.g. `processing`) alone does **not** prove a crash: the entry may still be running elsewhere, or its external work may already have succeeded (e.g. a payment taken) before the interruption. Before replaying, reconcile with the external system — check its result or your idempotency record for this actor — and only re-run when the work is not done and is safe to repeat. Entries with external side effects should be idempotent; a blind `restart` can double-charge.
+
+Recover, when safe, by sending an explicit event defined on the entering state, e.g. one that re-enters it:
 
 ```typescript
 // On the entering state (e.g. "processing" in the quick example), add:
 on: { restart: { target: "processing" } }
 
-// After the crash, reload and recover explicitly:
+// Reload, reconcile first (see above), then recover explicitly:
 const actor = await boundMachine.getActor("order-123");
 if (actor?.state === "processing") {
   await actor.send("restart", { customerId: "customer-456" }); // re-runs the entry
@@ -164,7 +166,7 @@ if (actor?.state === "processing") {
 
 ## Concurrency: `ActorConflictError`
 
-Built-in adapters save with an atomic compare-and-swap on the snapshot `version` (starting at `0`, incremented by 1 on every save). If two actor copies were loaded from the same version, only the first writer wins; the other's `send()` rejects with `ActorConflictError` — at the write-ahead save, before its entry runs, when the target has an entry.
+Built-in adapters save with an atomic compare-and-swap on the snapshot `version` (starting at `0`, incremented by 1 on every save). If two actor copies were loaded from the same version, only the first writer wins; the other's `send()` rejects with `ActorConflictError` — at the write-ahead save, before its entry runs, when the target has an entry. A conflict can also surface at the final save, after the entry already ran (another writer loaded after the write-ahead save and advanced the actor in between): the entry's external side effects may already have happened, so reconcile before deciding what to do next.
 
 machin never retries for you, and blindly retrying the same `send()` on the same stale actor will just conflict again. Reload the actor, inspect its current state and context, and then send explicitly if the event is still valid:
 
