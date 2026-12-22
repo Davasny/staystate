@@ -194,6 +194,11 @@ class ActorImpl<
 
     const targetStateConfig = states[targetStateName];
 
+    // Optimistic-concurrency version: each save below writes the next
+    // version, so version-aware adapters can compare-and-swap on it and
+    // reject stale writers (see Snapshot.version in types.ts).
+    let version = this.snapshot.version ?? 0;
+
     let newContext = this.context;
     let finalState = targetStateName as TStates;
     let errorMessage = this.snapshot.errorMessage;
@@ -201,6 +206,7 @@ class ActorImpl<
     // Execute entry function if defined
     if (targetStateConfig?.entry) {
       // persist the entering state before running the entry
+      version += 1;
       await this.adapter.save({
         id: this.id,
         state: targetStateName as TStates,
@@ -208,6 +214,7 @@ class ActorImpl<
         context: this.context,
         createdAt: this.snapshot.createdAt,
         updatedAt: new Date(),
+        version,
       });
 
       try {
@@ -259,6 +266,7 @@ class ActorImpl<
     }
 
     // Create new snapshot
+    version += 1;
     const newSnapshot: Snapshot<TContext, TStates> = {
       id: this.id,
       state: finalState,
@@ -266,6 +274,7 @@ class ActorImpl<
       context: newContext,
       createdAt: this.snapshot.createdAt,
       updatedAt: new Date(),
+      version,
     };
 
     // Persist via adapter

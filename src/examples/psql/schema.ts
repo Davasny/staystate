@@ -1,4 +1,4 @@
-import { pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { v7 as uuidv7 } from "uuid";
 import type { InferStates } from "@/index.js";
 import type { subscribeMachineConfig } from "../subscribe-machine-config.js";
@@ -18,6 +18,7 @@ export const subscriptionsTable = pgTable("subscriptions", {
   errorMessage: text().notNull(),
   createdAt: timestamp().notNull(),
   updatedAt: timestamp().notNull(),
+  version: integer().notNull().default(0),
 
   stripeCustomerId: text(),
 });

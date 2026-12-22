@@ -1,7 +1,7 @@
 import { integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { withDrizzlePg } from "@/adapters/drizzle/pg.js";
-import { ActorAlreadyExistsError } from "@/errors.js";
+import { ActorAlreadyExistsError, AdapterConfigError } from "@/errors.js";
 import { machine } from "@/machine.js";
 
 // Define a test table
@@ -11,6 +11,7 @@ const subscriptionsTable = pgTable("subscriptions", {
   errorMessage: text().notNull(),
   createdAt: timestamp().notNull(),
   updatedAt: timestamp().notNull(),
+  version: integer().notNull().default(0),
   count: integer().notNull(),
   name: text(),
 });
@@ -64,8 +65,17 @@ function createMockDb() {
     }),
     insert: vi.fn().mockReturnValue({
       values: vi.fn().mockImplementation((data: Record<string, unknown>) => {
+        const id = data["id"] as string;
+        if (storage.has(id)) {
+          throw Object.assign(
+            new Error(
+              'duplicate key value violates unique constraint "subscriptions_pkey"',
+            ),
+            { code: "23505" },
+          );
+        }
         insertedData = data;
-        storage.set(data["id"] as string, data);
+        storage.set(id, data);
         return Promise.resolve();
       }),
     }),
@@ -150,6 +160,7 @@ describe("withDrizzleSQLite()", () => {
         id: "sub_123",
         state: "inactive",
         errorMessage: "",
+        version: 0,
         count: 0,
         name: null,
       });
@@ -266,12 +277,14 @@ describe("withDrizzleSQLite()", () => {
       expect(updateCalls[0]?.set).toMatchObject({
         state: "activating",
         errorMessage: "",
+        version: 1,
         name: null,
         count: 0,
       });
       expect(updateCalls[1]?.set).toMatchObject({
         state: "active",
         errorMessage: "",
+        version: 2,
         name: "NewName",
         count: 1,
       });
@@ -288,6 +301,32 @@ describe("Type validation", () => {
     });
 
     expect(_boundMachine).toBeDefined();
+  });
+
+  it("rejects tables missing required system columns at bind time", () => {
+    const incompleteTable = pgTable("incomplete", {
+      id: uuid().primaryKey(),
+      state: text().notNull(),
+      createdAt: timestamp().notNull(),
+      updatedAt: timestamp().notNull(),
+      count: integer().notNull(),
+      name: text(),
+    });
+
+    expect(() =>
+      withDrizzlePg(
+        testMachine,
+        // Bypass the compile-time system-column check to exercise the
+        // runtime validation (JavaScript callers, casts).
+        { db: createMockDb(), table: incompleteTable } as never,
+      ),
+    ).toThrow(AdapterConfigError);
+    expect(() =>
+      withDrizzlePg(testMachine, {
+        db: createMockDb(),
+        table: incompleteTable,
+      } as never),
+    ).toThrow(/missing required system column/);
   });
 
   // Type-level test: mismatched context should produce error

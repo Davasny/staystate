@@ -18,8 +18,10 @@ sqlite.exec(`
   CREATE TABLE IF NOT EXISTS subscriptions (
    id TEXT PRIMARY KEY,
    state TEXT NOT NULL,
+   error_message TEXT NOT NULL,
    created_at INTEGER NOT NULL,
    updated_at INTEGER NOT NULL,
+   version INTEGER NOT NULL DEFAULT 0,
    stripe_customer_id TEXT
   )
 `);

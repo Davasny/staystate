@@ -11,6 +11,7 @@ const subscriptionsTable = sqliteTable("subscriptions", {
   errorMessage: text("error_message").notNull(),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+  version: integer("version").notNull().default(0),
   count: integer("count").notNull(),
   name: text("name"),
 });
@@ -61,8 +62,15 @@ function createMockDb() {
     }),
     insert: vi.fn().mockReturnValue({
       values: vi.fn().mockImplementation((data: Record<string, unknown>) => {
+        const id = data["id"] as string;
+        if (storage.has(id)) {
+          throw Object.assign(
+            new Error("UNIQUE constraint failed: subscriptions.id"),
+            { code: 2067 },
+          );
+        }
         insertedData = data;
-        storage.set(data["id"] as string, data);
+        storage.set(id, data);
         return Promise.resolve();
       }),
     }),
@@ -141,6 +149,7 @@ describe("withDrizzleSQLite() - SQLite", () => {
         id: "sub_123",
         state: "inactive",
         errorMessage: "",
+        version: 0,
         count: 0,
         name: null,
       });
@@ -254,12 +263,14 @@ describe("withDrizzleSQLite() - SQLite", () => {
       expect(updateCalls[0]?.set).toMatchObject({
         state: "activating",
         errorMessage: "",
+        version: 1,
         name: null,
         count: 0,
       });
       expect(updateCalls[1]?.set).toMatchObject({
         state: "active",
         errorMessage: "",
+        version: 2,
         name: "NewName",
         count: 1,
       });

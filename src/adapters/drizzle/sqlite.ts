@@ -1,11 +1,11 @@
 import type { SQLiteTableWithColumns } from "drizzle-orm/sqlite-core";
 import type { BoundMachine, MachineDefinition } from "@/types.js";
+import { BoundMachineImpl } from "../bound-machine.js";
 import {
-  BoundMachineImpl,
-  DrizzleAdapter,
+  createDrizzleAdapter,
   type DrizzleAdapterConfig,
-  SYSTEM_FIELDS,
   type ValidateContext,
+  type ValidateSystemColumns,
 } from "./core.js";
 
 // ============================================================
@@ -15,6 +15,13 @@ import {
 /**
  * Binds a machine definition to a Drizzle SQLite table, creating a BoundMachine
  * that can create, load, and persist actors.
+ *
+ * The table must provide the system columns `id`, `state`, `errorMessage`,
+ * `createdAt`, `updatedAt` and `version` (integer, default 0) alongside the
+ * context columns; missing or mistyped system columns are rejected here.
+ * Creation is a single atomic INSERT and versioned saves are
+ * compare-and-swap UPDATEs, so concurrent writers get
+ * `ActorAlreadyExistsError`/`ActorConflictError` instead of lost updates.
  *
  * @param machineDefinition - The machine definition created by machine()
  * @param config - Drizzle configuration with db instance and table
@@ -28,8 +35,10 @@ import {
  * const subscriptionsTable = sqliteTable("subscriptions", {
  *   id: text("id").primaryKey(),
  *   state: text("state").notNull(),
+ *   errorMessage: text("error_message").notNull(),
  *   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
  *   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+ *   version: integer("version").notNull().default(0),
  *   stripeCustomerId: text("stripe_customer_id"),
  * });
  *
@@ -52,18 +61,16 @@ export function withDrizzleSQLite<
   machineDefinition: MachineDefinition<TContext, TStates, TEvents, TStateNodes>,
   config: DrizzleAdapterConfig<TTable> &
     (ValidateContext<TContext, TTable> extends true
-      ? unknown
+      ? ValidateSystemColumns<TTable> extends true
+        ? unknown
+        : {
+            __error: "Table is missing required system columns (id, state, errorMessage, createdAt, updatedAt, version) or they have incompatible types";
+          }
       : { __error: "Context type does not match table columns" }),
 ): BoundMachine<TContext, TStates, TEvents, TStateNodes> {
-  // Extract context keys from table schema (excluding system fields)
-  const tableKeys = Object.keys(config.table);
-  const contextKeys = tableKeys.filter(
-    (k) => !SYSTEM_FIELDS.includes(k as (typeof SYSTEM_FIELDS)[number]),
-  );
-
-  const adapter = new DrizzleAdapter<TContext, TStates, TTable>(
+  const adapter = createDrizzleAdapter<TContext, TStates, TTable>(
     config as DrizzleAdapterConfig<TTable>,
-    contextKeys,
+    Object.keys(machineDefinition.config.states as Record<string, unknown>),
   );
 
   return new BoundMachineImpl(machineDefinition, adapter);

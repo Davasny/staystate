@@ -1,20 +1,23 @@
-import { eq } from "drizzle-orm";
-import { createActorFromSnapshot } from "@/actor.js";
-import { ActorAlreadyExistsError } from "@/errors.js";
-import type {
-  Actor,
-  Adapter,
-  BoundMachine,
-  MachineDefinition,
-  Snapshot,
-} from "@/types.js";
+import { and, eq, sql } from "drizzle-orm";
+import {
+  ActorAlreadyExistsError,
+  ActorConflictError,
+  AdapterConfigError,
+  InvalidSnapshotError,
+} from "@/errors.js";
+import type { Adapter, Snapshot } from "@/types.js";
+import { BoundMachineImpl } from "../bound-machine.js";
+
+export { BoundMachineImpl };
 
 // ============================================================
 // Type Utilities for Drizzle
 // ============================================================
 
 /**
- * System fields that are required in the table but not part of context
+ * System fields that are required in the table but not part of context.
+ * `version` is the optimistic-concurrency version: it starts at `0` and
+ * increments by exactly 1 on every save.
  */
 export const SYSTEM_FIELDS = [
   "id",
@@ -22,8 +25,9 @@ export const SYSTEM_FIELDS = [
   "errorMessage",
   "createdAt",
   "updatedAt",
+  "version",
 ] as const;
-type SystemFields = "id" | "state" | "errorMessage" | "createdAt" | "updatedAt";
+type SystemFields = (typeof SYSTEM_FIELDS)[number];
 
 /**
  * Minimal table interface that works across all Drizzle dialects
@@ -54,13 +58,34 @@ export type ValidateContext<TContext, TTable> =
       : false
     : false;
 
+/**
+ * Validate that the table carries every required system column with a
+ * compatible select type: string id/state/errorMessage, Date timestamps,
+ * numeric version.
+ */
+export type ValidateSystemColumns<TTable> =
+  TableSelect<TTable> extends {
+    id: string;
+    state: string;
+    errorMessage: string;
+    createdAt: Date;
+    updatedAt: Date;
+    version: number;
+  }
+    ? true
+    : false;
+
 // ============================================================
 // Types for database abstraction
 // ============================================================
 
+type UpdateQuery = Promise<unknown> & {
+  returning?: (selection: unknown) => Promise<unknown[]>;
+};
+
 /**
  * Minimal database interface needed by the adapter
- * This allows for easier mocking and testing
+ * This allows for easier mocking and testing.
  */
 export interface DrizzleDatabase {
   select(): {
@@ -75,13 +100,153 @@ export interface DrizzleDatabase {
   };
   update(table: unknown): {
     set(data: unknown): {
-      where(condition: unknown): Promise<unknown>;
+      where(condition: unknown): UpdateQuery;
     };
   };
 }
 
 // ============================================================
-// Drizzle Adapter Implementation
+// Validation / Parsing Helpers
+// ============================================================
+
+/** Drizzle columns expose `dataType`/`columnType`; other table-native keys (e.g. `enableRLS` on pg tables) do not. */
+export function getColumnKeys(table: DrizzleTable): string[] {
+  const record = table as unknown as Record<string, unknown>;
+  const keys = Object.keys(record);
+  const columnKeys = keys.filter((key) => {
+    const value = record[key];
+    return (
+      value !== null &&
+      typeof value === "object" &&
+      ("dataType" in value || "columnType" in value)
+    );
+  });
+  return columnKeys.length > 0 ? columnKeys : keys;
+}
+
+const EXPECTED_DATA_TYPES: Record<SystemFields, string> = {
+  id: "string",
+  state: "string",
+  errorMessage: "string",
+  createdAt: "date",
+  updatedAt: "date",
+  version: "number",
+};
+
+function validateTableColumns(table: DrizzleTable): string[] {
+  const record = table as unknown as Record<string, unknown>;
+  const columnKeys = getColumnKeys(table);
+
+  const missing = SYSTEM_FIELDS.filter((field) => !columnKeys.includes(field));
+  if (missing.length > 0) {
+    throw new AdapterConfigError(
+      `Drizzle table is missing required system column(s): ${missing.join(", ")}. ` +
+        "machin requires columns id (text/uuid), state (text), errorMessage (text), " +
+        "createdAt (timestamp), updatedAt (timestamp) and version (integer, default 0).",
+    );
+  }
+
+  for (const field of SYSTEM_FIELDS) {
+    const column = record[field] as { dataType?: unknown } | undefined;
+    const dataType = column?.dataType;
+    if (
+      typeof dataType === "string" &&
+      dataType !== EXPECTED_DATA_TYPES[field]
+    ) {
+      throw new AdapterConfigError(
+        `Drizzle column "${field}" has incompatible type "${dataType}": ` +
+          `machin expects a ${EXPECTED_DATA_TYPES[field]} column for "${field}" ` +
+          "(timestamps must use a Date mode, e.g. timestamp() in Postgres or " +
+          'integer({ mode: "timestamp" }) in SQLite).',
+      );
+    }
+  }
+
+  return columnKeys;
+}
+
+function invalidSnapshot(id: string, reason: string): InvalidSnapshotError {
+  return new InvalidSnapshotError(
+    `Stored snapshot for actor "${id}" is invalid: ${reason}`,
+  );
+}
+
+function parseStoredDate(id: string, field: string, value: unknown): Date {
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw invalidSnapshot(id, `${field} is not a valid date`);
+    }
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "string") {
+    const date = new Date(value);
+    if (!Number.isNaN(date.getTime())) {
+      return date;
+    }
+  }
+  throw invalidSnapshot(id, `${field} must be a date`);
+}
+
+function parseStoredVersion(id: string, value: unknown): number {
+  if (value === undefined || value === null) {
+    return 0;
+  }
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw invalidSnapshot(id, "version must be a non-negative integer");
+  }
+  return value;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < 5 && current !== null && typeof current === "object";
+    depth += 1
+  ) {
+    if (seen.has(current)) {
+      break;
+    }
+    seen.add(current);
+    const record = current as Record<string, unknown>;
+    if (
+      record.code === "23505" ||
+      record.code === 2067 ||
+      record.code === 1555
+    ) {
+      return true;
+    }
+    const message = typeof record.message === "string" ? record.message : "";
+    if (
+      /unique constraint/i.test(message) ||
+      /duplicate key/i.test(message) ||
+      /violates unique/i.test(message) ||
+      (/constraint failed/i.test(message) && /unique|primary/i.test(message))
+    ) {
+      return true;
+    }
+    current = record.cause;
+  }
+  return false;
+}
+
+function stripSystemFields(context: unknown): Record<string, unknown> {
+  if (!context || typeof context !== "object" || Array.isArray(context)) {
+    throw new TypeError("Actor context must be an object for SQL persistence");
+  }
+  const record = context as Record<string, unknown>;
+  const stripped: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (!(SYSTEM_FIELDS as readonly string[]).includes(key)) {
+      stripped[key] = value;
+    }
+  }
+  return stripped;
+}
+
+// ============================================================
+// Types for database abstraction
 // ============================================================
 
 /**
@@ -93,7 +258,16 @@ export interface DrizzleAdapterConfig<TTable extends DrizzleTable> {
 }
 
 /**
- * Creates a Drizzle adapter that implements the Adapter interface
+ * Creates a Drizzle adapter that implements the Adapter interface.
+ *
+ * Concurrency: rows carry a `version` column starting at 0. Creating is a
+ * single INSERT, so a duplicate id surfaces from the primary-key
+ * constraint as `ActorAlreadyExistsError`. Saving a versioned snapshot
+ * updates `WHERE id = ? AND version = ?` (expected = new version - 1) and
+ * checks the affected row via `RETURNING` where the driver supports it,
+ * so stale writers get `ActorConflictError`. Snapshots with no version
+ * (legacy direct `save` calls) are written unconditionally, incrementing
+ * the stored version in SQL.
  */
 export class DrizzleAdapter<
   TContext,
@@ -104,11 +278,17 @@ export class DrizzleAdapter<
   private readonly db: DrizzleDatabase;
   private readonly table: TTable;
   private readonly contextKeys: string[];
+  private readonly validStates: readonly string[] | undefined;
 
-  constructor(config: DrizzleAdapterConfig<TTable>, contextKeys: string[]) {
+  constructor(
+    config: DrizzleAdapterConfig<TTable>,
+    contextKeys: string[],
+    validStates?: readonly string[],
+  ) {
     this.db = config.db;
     this.table = config.table;
     this.contextKeys = contextKeys;
+    this.validStates = validStates;
   }
 
   async load(id: string): Promise<Snapshot<TContext, TStates> | null> {
@@ -126,19 +306,50 @@ export class DrizzleAdapter<
       return null;
     }
 
-    const rowRecord = row as Record<string, unknown>;
+    return this.parseRow(id, row as Record<string, unknown>);
+  }
+
+  private parseRow(
+    requestedId: string,
+    rowRecord: Record<string, unknown>,
+  ): Snapshot<TContext, TStates> {
+    if (typeof rowRecord.id !== "string" || rowRecord.id.length === 0) {
+      throw invalidSnapshot(requestedId, "id must be a non-empty string");
+    }
+    if (rowRecord.id !== requestedId) {
+      throw invalidSnapshot(
+        requestedId,
+        `id mismatch: stored row is for "${rowRecord.id}"`,
+      );
+    }
+    if (typeof rowRecord.state !== "string" || rowRecord.state.length === 0) {
+      throw invalidSnapshot(requestedId, "state must be a non-empty string");
+    }
+    if (this.validStates && !this.validStates.includes(rowRecord.state)) {
+      throw invalidSnapshot(requestedId, `unknown state "${rowRecord.state}"`);
+    }
+    if (
+      rowRecord.errorMessage !== undefined &&
+      rowRecord.errorMessage !== null &&
+      typeof rowRecord.errorMessage !== "string"
+    ) {
+      throw invalidSnapshot(requestedId, "errorMessage must be a string");
+    }
+
     const context = {} as Record<string, unknown>;
     for (const key of this.contextKeys) {
       context[key] = rowRecord[key];
     }
 
     return {
-      id: rowRecord.id as string,
+      id: rowRecord.id,
       state: rowRecord.state as TStates,
-      errorMessage: rowRecord.errorMessage as string,
+      // Rows written before the errorMessage column existed may hold NULL.
+      errorMessage: rowRecord.errorMessage ?? "",
       context: context as TContext,
-      createdAt: rowRecord.createdAt as Date,
-      updatedAt: rowRecord.updatedAt as Date,
+      createdAt: parseStoredDate(requestedId, "createdAt", rowRecord.createdAt),
+      updatedAt: parseStoredDate(requestedId, "updatedAt", rowRecord.updatedAt),
+      version: parseStoredVersion(requestedId, rowRecord.version),
     };
   }
 
@@ -148,18 +359,27 @@ export class DrizzleAdapter<
     context: TContext,
   ): Promise<Snapshot<TContext, TStates>> {
     const now = new Date();
-    const contextRecord = context as Record<string, unknown>;
 
+    // System fields are written last so a context value can never
+    // override them, even when a caller smuggles one in at runtime.
     const insertData = {
+      ...stripSystemFields(context),
       id,
       state,
       errorMessage: "",
       createdAt: now,
       updatedAt: now,
-      ...contextRecord,
+      version: 0,
     };
 
-    await this.db.insert(this.table).values(insertData);
+    try {
+      await this.db.insert(this.table).values(insertData);
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new ActorAlreadyExistsError(id);
+      }
+      throw error;
+    }
 
     return {
       id,
@@ -168,96 +388,86 @@ export class DrizzleAdapter<
       context,
       createdAt: now,
       updatedAt: now,
+      version: 0,
     };
   }
 
   async save(snapshot: Snapshot<TContext, TStates>): Promise<void> {
     const tableAny = this.table as Record<string, unknown>;
     const idColumn = tableAny.id as Parameters<typeof eq>[0];
-    const contextRecord = snapshot.context as Record<string, unknown>;
 
-    const updateData = {
+    const updateData: Record<string, unknown> = {
+      ...stripSystemFields(snapshot.context),
       state: snapshot.state,
-      errorMessage: snapshot.errorMessage,
+      errorMessage: snapshot.errorMessage ?? "",
       updatedAt: snapshot.updatedAt,
-      ...contextRecord,
     };
 
-    await this.db
+    if (snapshot.version === undefined) {
+      // Legacy unconditional save: bump the stored version in SQL.
+      updateData.version = sql`${tableAny.version as never} + 1`;
+      await this.db
+        .update(this.table)
+        .set(updateData)
+        .where(eq(idColumn, snapshot.id));
+      return;
+    }
+
+    if (snapshot.version === 0) {
+      // Freshly-created snapshot saved directly without going through an
+      // actor transition: keep the previous unconditional behaviour.
+      updateData.version = 0;
+      await this.db
+        .update(this.table)
+        .set(updateData)
+        .where(eq(idColumn, snapshot.id));
+      return;
+    }
+
+    const expectedVersion = snapshot.version - 1;
+    updateData.version = snapshot.version;
+
+    const versionColumn = tableAny.version as Parameters<typeof eq>[0];
+    const query = this.db
       .update(this.table)
       .set(updateData)
-      .where(eq(idColumn, snapshot.id));
+      .where(
+        and(
+          eq(idColumn, snapshot.id),
+          eq(versionColumn, expectedVersion),
+        ) as never,
+      ) as UpdateQuery;
+
+    if (typeof query.returning === "function") {
+      const rows = await query.returning({ id: tableAny.id });
+      if (Array.isArray(rows) && rows.length === 0) {
+        throw new ActorConflictError(snapshot.id, expectedVersion);
+      }
+      return;
+    }
+
+    // Drivers/mocks without RETURNING: the conditional WHERE still
+    // prevents overwriting a newer row in the database; we just cannot
+    // observe how many rows were affected from here.
+    await query;
   }
 }
 
-// ============================================================
-// Bound Machine Implementation
-// ============================================================
-
-export class BoundMachineImpl<
+export function createDrizzleAdapter<
   TContext,
   TStates extends string,
-  TEvents extends string,
-  TStateNodes,
   TTable extends DrizzleTable,
-> implements BoundMachine<TContext, TStates, TEvents, TStateNodes>
-{
-  private readonly machineDefinition: MachineDefinition<
-    TContext,
-    TStates,
-    TEvents,
-    TStateNodes
-  >;
-  private readonly adapter: DrizzleAdapter<TContext, TStates, TTable>;
-
-  constructor(
-    machineDefinition: MachineDefinition<
-      TContext,
-      TStates,
-      TEvents,
-      TStateNodes
-    >,
-    adapter: DrizzleAdapter<TContext, TStates, TTable>,
-  ) {
-    this.machineDefinition = machineDefinition;
-    this.adapter = adapter;
-  }
-
-  async createActor(
-    id: string,
-    context: TContext,
-  ): Promise<Actor<TContext, TStates, TEvents, TStateNodes>> {
-    // Check if actor already exists
-    const existing = await this.adapter.load(id);
-    if (existing) {
-      throw new ActorAlreadyExistsError(id);
-    }
-
-    const snapshot = await this.adapter.create(
-      id,
-      this.machineDefinition.config.initial,
-      context,
-    );
-
-    return createActorFromSnapshot(
-      snapshot,
-      this.machineDefinition,
-      this.adapter,
-    );
-  }
-
-  async getActor(
-    id: string,
-  ): Promise<Actor<TContext, TStates, TEvents, TStateNodes> | null> {
-    const snapshot = await this.adapter.load(id);
-    if (!snapshot) {
-      return null;
-    }
-
-    return createActorFromSnapshot(
-      snapshot,
-      this.machineDefinition,
-      this.adapter,
-    );
-  }
+>(
+  config: DrizzleAdapterConfig<TTable>,
+  validStates?: readonly string[],
+): DrizzleAdapter<TContext, TStates, TTable> {
+  const columnKeys = validateTableColumns(config.table);
+  const contextKeys = columnKeys.filter(
+    (key) => !(SYSTEM_FIELDS as readonly string[]).includes(key),
+  );
+  return new DrizzleAdapter<TContext, TStates, TTable>(
+    config,
+    contextKeys,
+    validStates,
+  );
 }

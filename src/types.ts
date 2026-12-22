@@ -595,6 +595,18 @@ export interface Snapshot<TContext, TStates extends string> {
   context: TContext;
   createdAt: Date;
   updatedAt: Date;
+  /**
+   * Optimistic-concurrency version. Built-in adapters always set it: it
+   * starts at `0` on create and increments by exactly 1 on every save.
+   * Snapshots persisted before versions existed may lack it; built-in
+   * adapters treat a missing version as `0`.
+   *
+   * When `save` receives a snapshot with version `N`, it must persist it
+   * only if the stored version is exactly `N - 1` (atomic compare-and-swap)
+   * and throw `ActorConflictError` otherwise. Custom adapters that ignore
+   * `version` keep working unchanged, but get no stale-write protection.
+   */
+  version?: number;
 }
 
 export interface Adapter<TContext, TStates extends string> {
@@ -604,6 +616,10 @@ export interface Adapter<TContext, TStates extends string> {
     state: TStates,
     context: TContext,
   ): Promise<Snapshot<TContext, TStates>>;
+  /**
+   * Persist a snapshot. See `Snapshot.version`: implementations with a
+   * versioned snapshot must reject stale writes with `ActorConflictError`.
+   */
   save(snapshot: Snapshot<TContext, TStates>): Promise<void>;
 }
 

@@ -28,6 +28,7 @@ export const subscriptionsTable = sqliteTable("subscriptions", {
   errorMessage: text("error_message").notNull(),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+  version: integer("version").notNull().default(0),
 
   // Context fields
   stripeCustomerId: text("stripe_customer_id"),

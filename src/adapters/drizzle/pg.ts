@@ -1,11 +1,11 @@
 import type { PgTable } from "drizzle-orm/pg-core";
 import type { BoundMachine, MachineDefinition } from "@/types";
+import { BoundMachineImpl } from "../bound-machine.js";
 import {
-  BoundMachineImpl,
-  DrizzleAdapter,
+  createDrizzleAdapter,
   type DrizzleAdapterConfig,
-  SYSTEM_FIELDS,
   type ValidateContext,
+  type ValidateSystemColumns,
 } from "./core";
 
 // ============================================================
@@ -16,20 +16,29 @@ import {
  * Binds a machine definition to a Drizzle PostgreSQL table, creating a BoundMachine
  * that can create, load, and persist actors.
  *
+ * The table must provide the system columns `id`, `state`, `errorMessage`,
+ * `createdAt`, `updatedAt` and `version` (integer, default 0) alongside the
+ * context columns; missing or mistyped system columns are rejected here.
+ * Creation is a single atomic INSERT and versioned saves are
+ * compare-and-swap UPDATEs, so concurrent writers get
+ * `ActorAlreadyExistsError`/`ActorConflictError` instead of lost updates.
+ *
  * @param machineDefinition - The machine definition created by machine()
  * @param config - Drizzle configuration with db instance and table
  * @returns A BoundMachine with createActor and getActor methods
  *
  * @example
  * ```ts
- * import { pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+ * import { integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
  * import { withDrizzlePg } from "machin/drizzle/pg";
  *
  * const subscriptionsTable = pgTable("subscriptions", {
  *   id: uuid().primaryKey(),
  *   state: text().notNull(),
+ *   errorMessage: text().notNull(),
  *   createdAt: timestamp().notNull(),
  *   updatedAt: timestamp().notNull(),
+ *   version: integer().notNull().default(0),
  *   stripeCustomerId: text(),
  * });
  *
@@ -51,18 +60,16 @@ export function withDrizzlePg<
   machineDefinition: MachineDefinition<TContext, TStates, TEvents, TStateNodes>,
   config: DrizzleAdapterConfig<TTable> &
     (ValidateContext<TContext, TTable> extends true
-      ? unknown
+      ? ValidateSystemColumns<TTable> extends true
+        ? unknown
+        : {
+            __error: "Table is missing required system columns (id, state, errorMessage, createdAt, updatedAt, version) or they have incompatible types";
+          }
       : { __error: "Context type does not match table columns" }),
 ): BoundMachine<TContext, TStates, TEvents, TStateNodes> {
-  // Extract context keys from table schema (excluding system fields)
-  const tableKeys = Object.keys(config.table);
-  const contextKeys = tableKeys.filter(
-    (k) => !SYSTEM_FIELDS.includes(k as (typeof SYSTEM_FIELDS)[number]),
-  );
-
-  const adapter = new DrizzleAdapter<TContext, TStates, TTable>(
+  const adapter = createDrizzleAdapter<TContext, TStates, TTable>(
     config as DrizzleAdapterConfig<TTable>,
-    contextKeys,
+    Object.keys(machineDefinition.config.states as Record<string, unknown>),
   );
 
   return new BoundMachineImpl(machineDefinition, adapter);

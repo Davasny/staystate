@@ -3,7 +3,12 @@
 // Actor factory (for custom adapters)
 export { createActorFromSnapshot } from "./actor.js";
 // Errors
-export { ActorAlreadyExistsError } from "./errors.js";
+export {
+  ActorAlreadyExistsError,
+  ActorConflictError,
+  AdapterConfigError,
+  InvalidSnapshotError,
+} from "./errors.js";
 export { machine } from "./machine.js";
 
 // Types
