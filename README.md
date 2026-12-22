@@ -22,8 +22,8 @@ machin handles both. Define your machine, pick a storage adapter, and your state
 
 - Awaitable by design
 - Postgres, SQLite, and Redis adapters included
-- Full TypeScript inference for states, events, and context
-- Inspect sendable events with `actor.nextEvents`
+- Full TypeScript inference for states, events, context, and event payloads
+- Optimistic concurrency: stale actors fail with `ActorConflictError` instead of overwriting newer state
 
 ## Installation
 
@@ -31,100 +31,87 @@ machin handles both. Define your machine, pick a storage adapter, and your state
 npm install machin
 ```
 
-```bash
-pnpm add machin
-```
-
-```bash
-yarn add machin
-```
-
 ## Quick example
 
 ```typescript
-import { machine } from "machin";
+import { integer, pgTable, text, timestamp } from "drizzle-orm/pg-core";
+import { machine, type InferStates } from "machin";
 import { withDrizzlePg } from "machin/drizzle/pg";
 
 type Context = { customerId: string | null };
 
-// Define your machine
 const orderMachine = machine<Context>().define({
   initial: "pending",
   states: {
-    pending: {
-      on: { confirm: { target: "processing" } },
-    },
+    pending: { on: { confirm: { target: "processing" } } },
     processing: {
       entry: async (ctx, event: { customerId: string }) => {
-        // Do async work here
-        return { ...ctx, customerId: event.customerId };
+        // Do async work here, then return the new context.
+        return { customerId: event.customerId };
       },
       onSuccess: { target: "completed" },
       onError: { target: "failed" },
     },
     completed: {},
-    failed: {
-      on: { retry: { target: "processing" } },
-    },
+    failed: { on: { retry: { target: "processing" } } },
   },
 });
 
-// Bind to storage
-const boundMachine = withDrizzlePg(orderMachine, { db, table: ordersTable });
+// The table carries machin's system columns plus one column per context field.
+const ordersTable = pgTable("orders", {
+  id: text().primaryKey(),
+  state: text().$type<InferStates<typeof orderMachine>>().notNull(),
+  errorMessage: text().notNull(),
+  createdAt: timestamp().notNull(),
+  updatedAt: timestamp().notNull(),
+  version: integer().notNull().default(0),
+  customerId: text(), // Context.customerId
+});
 
-// Create an actor and inspect what can be sent now
+const boundMachine = withDrizzlePg(orderMachine, { db, table: ordersTable }); // db: your Drizzle instance
+
 const actor = await boundMachine.createActor("order-123", { customerId: null });
-console.log(actor.nextEvents); // ["confirm"]
+actor.nextEvents; // ["confirm"] — event names defined on "pending"
+actor.can("confirm", { customerId: "customer-456" }); // true — same arguments as send()
 
-// Actors are immutable, so keep the returned actor
+// Actors are immutable: send() returns the next actor.
 const nextActor = await actor.send("confirm", { customerId: "customer-456" });
-
-console.log(nextActor.state); // "completed"
-console.log(nextActor.nextEvents); // []
+nextActor.state; // "completed" — processing's entry ran, then onSuccess was followed automatically
+nextActor.context; // { customerId: "customer-456" }
+nextActor.errorMessage; // ""
 ```
 
-State is persisted automatically after each transition.
+## Checking events: `nextEvents` and `can`
 
-## Inspecting next events
-
-Each actor exposes `nextEvents`, which lists the event names available from its current state.
+- `actor.nextEvents` lists, structurally, the event names defined on the actor's current state. Guards are never evaluated there, so an event whose guard would reject the current context/payload is still listed. It returns names only — payloads are still passed to `send()`/`can()` as required.
+- `actor.can(event, payload?)` takes exactly the same arguments as `send()` (a payload is required exactly when `send()` requires one) and synchronously evaluates guards against the current state and context, so it gives the exact answer for a concrete payload:
 
 ```typescript
-const actor = await boundMachine.getActor("order-123");
-
-if (actor) {
-  console.log(actor.state);
-  console.log(actor.nextEvents);
+if (actor.can("confirm", { customerId: "customer-456" })) {
+  await actor.send("confirm", { customerId: "customer-456" });
 }
 ```
 
-`nextEvents` returns names only. If an event targets a state with an `entry` payload, you still pass that payload when calling `send()`.
+A guard that throws propagates out of `can()` and `send()` unchanged; it is never treated as an entry failure.
 
-## Conditional transitions
+## Guards and payloads
 
-Guards can be used in `on`, `onSuccess`, and `onError`. For entry states, `onSuccess`
-guards run against the updated context returned by `entry`.
+Guard payloads are not inferred from the target state — annotate the payload parameter explicitly. An unannotated payload is `unknown`, so reading properties from it is a compile error. The annotation must accept every payload this transition may deliver to the guard: when a target entry requires a payload, that entry payload is what `send()`/`can()` require; when no target entry does, a concrete guard annotation supplies the payload type.
 
 ```typescript
-import { machine } from "machin";
-
-type OrderContext = {
-  paymentStatus:
-    | "pending"
-    | "authorized"
-    | "requires_manual_review"
-    | "retryable_failure";
+type PaymentContext = {
   attempts: number;
+  paymentStatus: "pending" | "authorized" | "requires_manual_review";
 };
 
-const orderMachine = machine<OrderContext>().define({
+const paymentMachine = machine<PaymentContext>().define({
   initial: "awaiting_payment",
   states: {
     awaiting_payment: {
       on: {
         charge: [
           {
-            guard: (ctx, payload) =>
+            guard: (ctx, payload: { amount: number }) =>
               ctx.attempts < 3 && payload.amount > 0,
             target: "charging_card",
           },
@@ -133,32 +120,15 @@ const orderMachine = machine<OrderContext>().define({
       },
     },
     charging_card: {
-      entry: async (
-        ctx,
-        event: {
-          amount: number;
-          outcome: "authorized" | "requires_manual_review" | "retryable_failure";
-        },
-      ) => {
-        return {
-          ...ctx,
-          attempts: ctx.attempts + 1,
-          paymentStatus: event.outcome,
-        };
-      },
+      entry: async (ctx, event: { amount: number }) => ({
+        attempts: ctx.attempts + 1,
+        paymentStatus:
+          event.amount <= 1000 ? "authorized" : "requires_manual_review",
+      }),
+      // onSuccess guards take only the context, evaluated after entry returns.
       onSuccess: [
-        {
-          guard: (ctx) => ctx.paymentStatus === "authorized",
-          target: "paid",
-        },
-        {
-          guard: (ctx) => ctx.paymentStatus === "requires_manual_review",
-          target: "awaiting_manual_review",
-        },
-        {
-          guard: (ctx) => ctx.paymentStatus === "retryable_failure",
-          target: "payment_failed",
-        },
+        { guard: (ctx) => ctx.paymentStatus === "authorized", target: "paid" },
+        { target: "awaiting_manual_review" },
       ],
       onError: { target: "payment_failed" },
     },
@@ -169,44 +139,55 @@ const orderMachine = machine<OrderContext>().define({
 });
 ```
 
-## Error handling
+## Entries, automatic chains, and write-ahead saves
 
-When an `entry` function throws, `onError` can transition to a failure state and
-optionally update context with error details.
+- Before an entry runs, machin persists the entering state with the next snapshot version (a *write-ahead* save). The entry then runs, and its `onSuccess`/`onError` target is followed automatically within the same `send()` (or `createActor()` for the initial state) — including that target's entry, and so on.
+- The initial state's entry runs at `createActor()` time; loading an actor with `getActor()` never replays an entry.
+- Initial entries and automatically chained entries (`onSuccess`/`onError` targets) receive **no payload** — the type system rejects definitions where such an entry requires one. Only the first entry reached by an explicit `send()` receives that event's payload.
+- Keep automatic chains acyclic: a state entered automatically (initially or via `onSuccess`/`onError`) must not be re-entered automatically within the same chain — the first repeat is rejected before its save or entry runs again. Use an explicit event for another pass through a state.
+- Guards, entries, `onActorError`, and `actor.context` receive clones of plain context/payload values, so mutating them cannot corrupt stored state. Class instances and functions are passed by reference instead of cloned — keep context as plain data (see also the Redis JSON restrictions below).
+
+### Recovering from an interrupted entry
+
+If the process dies while an entry is running, the write-ahead save has already persisted the entering state with the pre-entry context, and the actor rests there. Reloading does not re-run the entry; recover by sending an explicit event defined on the entering state, e.g. one that re-enters it:
 
 ```typescript
-import { machine } from "machin";
+// On the entering state (e.g. "processing" in the quick example), add:
+on: { restart: { target: "processing" } }
 
-type PaymentContext = { result: string | null };
-
-const paymentMachine = machine<PaymentContext>().define({
-  initial: "pending",
-  states: {
-    pending: { on: { charge: { target: "charging" } } },
-    charging: {
-      entry: async (ctx, event: { amount: number }) => {
-        return { ...ctx, result: await charge(event.amount) };
-      },
-      onSuccess: { target: "completed" },
-      onError: {
-        target: "charging_failed",
-      },
-    },
-    completed: {},
-    charging_failed: { on: { retry: { target: "charging" } } },
-  },
-  onActorError: ({ id, state, error, context }) => {
-    logger.error({ id, state, error, context }, "Actor entry failed");
-  },
-});
+// After the crash, reload and recover explicitly:
+const actor = await boundMachine.getActor("order-123");
+if (actor?.state === "processing") {
+  await actor.send("restart", { customerId: "customer-456" }); // re-runs the entry
+}
 ```
 
-When an `entry` fails and an `onError` branch matches, machin stores the thrown
-message in the internal `errorMessage` snapshot field and persists it with the
-new state.
+## Concurrency: `ActorConflictError`
 
-Guarded `onError` arrays still choose the failure state. The library stores the
-same error message regardless of which branch matches.
+Built-in adapters save with an atomic compare-and-swap on the snapshot `version` (starting at `0`, incremented by 1 on every save). If two actor copies were loaded from the same version, only the first writer wins; the other's `send()` rejects with `ActorConflictError` — at the write-ahead save, before its entry runs, when the target has an entry.
+
+machin never retries for you, and blindly retrying the same `send()` on the same stale actor will just conflict again. Reload the actor, inspect its current state and context, and then send explicitly if the event is still valid:
+
+```typescript
+import { ActorConflictError } from "machin";
+
+try {
+  await actor.send("confirm", { customerId: "customer-456" });
+} catch (error) {
+  if (error instanceof ActorConflictError) {
+    const fresh = await boundMachine.getActor("order-123");
+    // Decide based on `fresh` — do not re-send on the stale actor.
+  } else {
+    throw error;
+  }
+}
+```
+
+Custom adapters only get this protection if they compare-and-swap on `version` and throw `ActorConflictError` for stale writes; adapters that ignore `version` keep working but can overwrite newer state.
+
+## Error handling
+
+When an `entry` throws, `onActorError` fires once with `{ id, state, error, context }` (the pre-entry context; its exceptions and async rejections are ignored and never break the transition). Then guarded `onError` branches — which receive the pre-entry context and the thrown error — pick the failure state (targets shown are states of your machine):
 
 ```typescript
 onError: [
@@ -214,21 +195,14 @@ onError: [
     guard: (_ctx, error) => error instanceof RetryablePaymentError,
     target: "retryable_failure",
   },
-  {
-    target: "fatal_failure",
-  },
+  { target: "fatal_failure" },
 ]
 ```
 
-Error handling semantics:
-
-- `onActorError` fires once when an `entry` throws.
-- `onActorError` receives a single payload object (`{ id, state, error, context }`)
-  with the original context before persistence.
-- Exceptions thrown by `onActorError` are ignored.
-- `errorMessage` is set when a matching `onError` transition handles an error.
-- `errorMessage` is cleared after a successful `entry` transition.
-- Non-entry transitions preserve the existing `errorMessage`.
+- `onError` only chooses the target state. It does **not** update the context: the persisted context remains the pre-entry context, and the failure is recorded in `actor.errorMessage` (the thrown error's message, or `String(error)` for non-`Error` values; `""` when there is no current error) — the same regardless of which branch matches.
+- `errorMessage` is cleared after a successful entry and preserved by transitions that enter a state without an entry. Explicit recovery events (e.g. `retry` in the quick example) start a new chain; note `retry` there requires a payload because its target's entry does.
+- If no `onError` branch matches (or none is defined), the original error propagates to the caller of `send()`/`createActor()` and the actor rests in the entering state, for explicit recovery as described above.
+- Exceptions thrown by `onSuccess`/`onError` *guards* propagate as themselves; they are not entry failures and do not trigger `onActorError`/`onError`.
 
 ## Storage adapters
 
@@ -237,7 +211,7 @@ Error handling semantics:
 ```typescript
 import { withDrizzlePg } from "machin/drizzle/pg";
 
-const machine = withDrizzlePg(machineConfig, { db, table: myTable });
+const boundMachine = withDrizzlePg(orderMachine, { db, table: ordersTable });
 ```
 
 ### SQLite
@@ -245,7 +219,7 @@ const machine = withDrizzlePg(machineConfig, { db, table: myTable });
 ```typescript
 import { withDrizzleSQLite } from "machin/drizzle/sqlite";
 
-const machine = withDrizzleSQLite(machineConfig, { db, table: myTable });
+const boundMachine = withDrizzleSQLite(orderMachine, { db, table: sqliteOrdersTable }); // your SQLite table
 ```
 
 ### Redis
@@ -255,24 +229,21 @@ import { createClient } from "redis";
 import { withRedis } from "machin/redis";
 
 const client = await createClient({ url: "redis://localhost:6379" }).connect();
-const machine = withRedis(machineConfig, { client });
+const boundMachine = withRedis(orderMachine, { client });
 ```
+
+Writes require an atomic client — there is no non-atomic fallback:
+
+- **Redis:** the client must support `eval()` (Lua scripting). Creation is an atomic Lua create-if-absent and saves are atomic Lua compare-and-swaps. A get/set-only client can load snapshots, but writes reject with `AdapterConfigError` before anything is written.
+- **Drizzle:** saves must verify the affected row, via `returning()` or a `run()` result reporting `changes`/`rowsAffected`/`rowCount`. A driver/build reporting neither refuses the save with `AdapterConfigError` before the update (and before any entry) runs.
 
 ## Table schema
 
-Your table needs these columns:
+A Drizzle table needs machin's system columns — `id` (text/uuid, primary key), `state` (text), `errorMessage` (text, required; `""` means no current error), `createdAt`/`updatedAt` (timestamps), and `version` (integer, `NOT NULL DEFAULT 0`) — plus one column for each context field, named after the context property (or mapped explicitly). Context fields must not reuse system column names. Missing or mistyped system columns are rejected at bind time (`AdapterConfigError`).
 
-- `id` (text, primary key)
-- `state` (text)
-- `errorMessage` (text, required; empty string means no current error)
-- `createdAt` (timestamp)
-- `updatedAt` (timestamp)
-
-Plus any columns for your context fields.
+Context is persisted data, so keep it plain: values must fit their columns' types in Drizzle, and in Redis the context must be JSON-safe — the adapter rejects functions, `undefined`, symbols, bigints, non-finite numbers, cycles, `Date`s, and class instances instead of silently corrupting them. Serialize such values yourself before storing them in context.
 
 ## Type inference utilities
-
-machin provides type inference utilities to extract types from your machine definitions. This is useful for typing database columns, API responses, or any other code that needs to work with machine states, events, or context.
 
 ```typescript
 import { machine, InferStates, InferEvents, InferContext } from "machin";
@@ -285,41 +256,27 @@ const myMachine = machine<{ count: number }>().define({
   },
 });
 
-// Infer types from the machine
 type States = InferStates<typeof myMachine>;   // "idle" | "running"
 type Events = InferEvents<typeof myMachine>;   // "start" | "stop"
 type Context = InferContext<typeof myMachine>; // { count: number }
 ```
 
-### Using with Drizzle schemas
-
-The inference utilities are particularly useful for typing your database schema columns:
-
-```typescript
-import { pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
-import { InferStates } from "machin";
-import { orderMachine } from "./order-machine";
-
-// Infer the state type from your machine
-type OrderState = InferStates<typeof orderMachine>;
-// → "pending" | "processing" | "completed" | "failed"
-
-export const ordersTable = pgTable("orders", {
-  id: uuid().primaryKey(),
-  state: text().$type<OrderState>().notNull(),
-  errorMessage: text().notNull(),
-  createdAt: timestamp().notNull(),
-  updatedAt: timestamp().notNull(),
-});
-```
-
-This ensures your database schema stays in sync with your machine definition - if you add or remove states from your machine, TypeScript will catch any mismatches.
+`InferStates` is handy for typing a table's `state` column, as in the quick example — adding a state to the machine then surfaces type errors wherever the column is used out of sync.
 
 ### Migrating to 2.0.0
 
-`machin@2.0.0` adds the required internal `errorMessage` field. Existing
-database tables need an `errorMessage`/`error_message` text column. Existing
-snapshots should be backfilled with an empty string.
+**Drizzle tables** gain two required system columns. For an existing Postgres table (adapt the `errorMessage` column name to your mapping, e.g. `error_message`):
+
+```sql
+ALTER TABLE orders ADD COLUMN errorMessage text;
+UPDATE orders SET errorMessage = '' WHERE errorMessage IS NULL;
+ALTER TABLE orders ALTER COLUMN errorMessage SET NOT NULL;
+ALTER TABLE orders ADD COLUMN version integer NOT NULL DEFAULT 0;
+```
+
+Existing rows carry `version` 0 and are upgraded on their next save. In the Drizzle schema, declare them as `errorMessage: text().notNull()` and `version: integer().notNull().default(0)`.
+
+**Redis** needs no data migration: snapshots written before `errorMessage`/`version` existed load with `""`/`0` and are upgraded on their next save. The client must support `eval()` for writes (see Storage adapters).
 
 ## License
 
