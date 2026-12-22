@@ -71,7 +71,7 @@ const ordersTable = pgTable("orders", {
 const boundMachine = withDrizzlePg(orderMachine, { db, table: ordersTable }); // db: your Drizzle instance
 
 const actor = await boundMachine.createActor("order-123", { customerId: null });
-actor.nextEvents; // ["confirm"] — event names defined on "pending"
+actor.nextEvents; // ["confirm"] — available from "pending" for the current context
 actor.can("confirm", { customerId: "customer-456" }); // true — same arguments as send()
 
 // Actors are immutable: send() returns the next actor.
@@ -83,7 +83,7 @@ nextActor.errorMessage; // ""
 
 ## Checking events: `nextEvents` and `can`
 
-- `actor.nextEvents` lists, structurally, the event names defined on the actor's current state. Guards are never evaluated there, so an event whose guard would reject the current context/payload is still listed. It returns names only — payloads are still passed to `send()`/`can()` as required.
+- `actor.nextEvents` is the frozen, cached (per actor, evaluated lazily on first access) list of event names available from the current state for the current context. An event is included if any branch is unguarded (including a fallback), its context guard passes, it has a two-argument payload guard, or its context guard throws. An event is omitted only when every branch is a context-only guard that returns `false` for the current context. Payload guards are never called without a payload — they are listed as candidates, so use `can()` for the exact answer with a concrete payload.
 - `actor.can(event, payload?)` takes exactly the same arguments as `send()` (a payload is required exactly when `send()` requires one) and synchronously evaluates guards against the current state and context, so it gives the exact answer for a concrete payload:
 
 ```typescript
@@ -92,7 +92,28 @@ if (actor.can("confirm", { customerId: "customer-456" })) {
 }
 ```
 
-A guard that throws propagates out of `can()` and `send()` unchanged; it is never treated as an entry failure.
+Context filtering in practice (`start` is omitted while `ready` is `false`; `reset` is unguarded on the same state):
+
+```typescript
+const jobMachine = machine<{ ready: boolean }>().define({
+  initial: "idle",
+  states: {
+    idle: {
+      on: {
+        start: { guard: (ctx) => ctx.ready, target: "running" },
+        reset: { target: "idle" },
+      },
+    },
+    running: {},
+  },
+});
+
+actor.nextEvents; // ["reset"] when ready is false; ["start", "reset"] when true
+```
+
+Caveat: payload-guard detection uses `Function.length`, which stops counting at the first default or rest parameter — `(ctx, payload = {}) => …` and `(ctx, ...rest) => …` are treated as context-only and evaluated with `undefined`/the default, so they may be wrongly omitted. Declare a plain second parameter (`(ctx, payload) => …`) to get candidate treatment in `nextEvents`; `can()` remains exact either way.
+
+A guard that throws propagates out of `can()` and `send()` unchanged (never treated as an entry failure), but remains a candidate in `nextEvents` instead of throwing from that listing.
 
 ## Guards and payloads
 
@@ -236,7 +257,7 @@ const boundMachine = withRedis(orderMachine, { client });
 
 Writes require an atomic client — there is no non-atomic fallback:
 
-- **Redis:** the client must support `eval()` (Lua scripting). Creation is an atomic Lua create-if-absent and saves are atomic Lua compare-and-swaps. A get/set-only client can load snapshots, but writes reject with `AdapterConfigError` before anything is written.
+- **Redis:** use the official `redis` client (`createClient().connect()`). Creation is a single atomic `SET key value NX` (create-if-absent). Each save duplicates the client onto an isolated connection and runs an optimistic-locking `WATCH` → version check → `MULTI`/`EXEC` compare-and-swap there — the shared connection never carries `WATCH` state — so a stale writer gets `ActorConflictError` instead of overwriting newer state. The client must therefore support `set(..., { NX: true })` and `duplicate()` (whose duplicate supports `watch()`/`multi()`/`connect()`/`close()`); a get/set-only client can load snapshots, but writes reject with `AdapterConfigError` before anything is written. There is no non-atomic fallback.
 - **Drizzle:** saves must verify the affected row, via `returning()` or a `run()` result reporting `changes`/`rowsAffected`/`rowCount`. A driver/build reporting neither refuses the save with `AdapterConfigError` before the update (and before any entry) runs.
 
 ## Table schema
@@ -278,7 +299,7 @@ ALTER TABLE orders ADD COLUMN version integer NOT NULL DEFAULT 0;
 
 Existing rows carry `version` 0 and are upgraded on their next save. In the Drizzle schema, declare them as `errorMessage: text().notNull()` and `version: integer().notNull().default(0)`.
 
-**Redis** needs no data migration: snapshots written before `errorMessage`/`version` existed load with `""`/`0` and are upgraded on their next save. The client must support `eval()` for writes (see Storage adapters).
+**Redis** needs no data migration: snapshots written before `errorMessage`/`version` existed load with `""`/`0` and are upgraded on their next save. The client must support `SET … NX` and `duplicate()` for writes (see Storage adapters).
 
 ## License
 
