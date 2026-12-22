@@ -172,6 +172,52 @@ describe.skipIf(!redisUrl)("live Redis adapter (opt-in)", () => {
     return id;
   }
 
+  // Shared one-shot barrier for save transactions: the GET inside each
+  // save's WATCH → GET → MULTI/EXEC sequence waits until both competing
+  // saves have read the same stored version, so the two transactions
+  // genuinely overlap and one EXEC must abort — instead of the loser
+  // merely noticing the newer version at GET time after the winner
+  // already committed. Later saves pass straight through.
+  const saveBarrier = (() => {
+    let arrivals = 0;
+    let tripped = false;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return async function waitForBothSaves(): Promise<void> {
+      if (tripped) {
+        return;
+      }
+      arrivals += 1;
+      if (arrivals === 2) {
+        tripped = true;
+        release();
+      }
+      await gate;
+    };
+  })();
+
+  function withSaveGetBarrier(client: RedisClient): RedisClient {
+    return {
+      get: (key: string) => client.get(key),
+      set: (key: string, value: string, options?: { NX?: true }) =>
+        client.set(key, value, options),
+      duplicate: () => {
+        const duplicate = client.duplicate();
+        const originalGet = duplicate.get.bind(duplicate);
+        Object.defineProperty(duplicate, "get", {
+          value: async (key: string) => {
+            const value = await originalGet(key);
+            await saveBarrier();
+            return value;
+          },
+        });
+        return duplicate;
+      },
+    } as unknown as RedisClient;
+  }
+
   beforeEach(() => {
     entryCalls = 0;
   });
@@ -182,8 +228,12 @@ describe.skipIf(!redisUrl)("live Redis adapter (opt-in)", () => {
     }
     clientA = await connectRedis(redisUrl);
     clientB = await connectRedis(redisUrl);
-    machineA = withRedis(testMachine, { client: clientA });
-    machineB = withRedis(testMachine, { client: clientB });
+    machineA = withRedis(testMachine, {
+      client: withSaveGetBarrier(clientA),
+    });
+    machineB = withRedis(testMachine, {
+      client: withSaveGetBarrier(clientB),
+    });
   }, 30_000);
 
   afterAll(async () => {
