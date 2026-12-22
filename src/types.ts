@@ -963,12 +963,25 @@ export interface Actor<
   /** Message of the entry error handled by the last `onError` transition, or `""`. */
   readonly errorMessage: string;
   /**
-   * Event names defined by the current state, structurally: every event
-   * with a transition (`on`) from this state, whether or not its guards
-   * would currently pass. No guards are invoked to compute this list, so
-   * it may include events `can` would reject. Use `can(event, payload?)`
-   * for a precise check with the current context (and payload, when the
-   * event requires one).
+   * Non-empty events available from the current state for its current
+   * context. An event is listed when a branch is unguarded, a
+   * context-only guard (`guard.length <= 1`) matches the current context,
+   * is a payload guard (`guard.length > 1` — kept as a candidate and never
+   * called without a payload), or a context-only guard throws (kept as a
+   * candidate rather than throwing from this property). An event whose
+   * branches are all context-only guards returning false is omitted. Use
+   * `can(event, payload?)` for the exact check with a concrete payload —
+   * a listed payload candidate may still be rejected by `can`/`send`.
+   *
+   * Evaluated lazily on first access (never during construction or
+   * hydration) with a cloned context; the frozen result is cached per
+   * actor, and `send` returns a refreshed actor. Because
+   * `Function.length` stops counting at the first default or rest
+   * parameter, `(ctx, payload = {...}) => ...` reports length 1 and is
+   * evaluated as context-only with `undefined` (its default applies): if
+   * the default does not match, the event is omitted even though `can`
+   * with another payload could pass. Declare the payload parameter
+   * without a default to get candidate treatment.
    */
   readonly nextEvents: readonly TEvents[];
   send: ActorSendMethod<TContext, TStates, TEvents, TStateNodes>;

@@ -588,7 +588,7 @@ describe("Actor", () => {
       expect(actor.nextEvents).toEqual(["start"]);
     });
 
-    it("lists guarded events structurally without evaluating guards; can() filters", () => {
+    it("hides context-only guarded events that do not match; can() filters", () => {
       type GuardedContext = { enabled: boolean };
 
       const activateGuard = vi.fn((ctx: GuardedContext) => ctx.enabled);
@@ -638,11 +638,15 @@ describe("Actor", () => {
         mockAdapter as Adapter<GuardedContext, "idle" | "active" | "disabled">,
       );
 
-      // Construction is structural: guards are never called to build it.
+      // Construction/hydration is lazy: no guard runs until first access.
       expect(activateGuard).not.toHaveBeenCalled();
-      expect(disabledActor.nextEvents).toEqual(["activate", "disable"]);
+      expect(disabledActor.nextEvents).toEqual(["disable"]);
+      expect(activateGuard).toHaveBeenCalledTimes(1);
       expect(enabledActor.nextEvents).toEqual(["activate", "disable"]);
-      expect(activateGuard).not.toHaveBeenCalled();
+      expect(activateGuard).toHaveBeenCalledTimes(2);
+      // The frozen result is cached per actor: re-reading does not re-run.
+      expect(disabledActor.nextEvents).toBe(disabledActor.nextEvents);
+      expect(activateGuard).toHaveBeenCalledTimes(2);
 
       // can() is the precise, guard-evaluating check.
       expect(disabledActor.can("activate")).toBe(false);
@@ -650,12 +654,14 @@ describe("Actor", () => {
       expect(disabledActor.can("disable")).toBe(true);
     });
 
-    it("does not hide payload guards with default or optional payloads", () => {
+    it("keeps payload guards as candidates without calling them without a payload", () => {
       type Ctx = { enabled: boolean };
 
-      const defaultedGuard = vi.fn(
-        (_ctx: Ctx, payload: { code: string } = { code: "go" }) =>
-          payload.code === "go",
+      // `requiredGuard` dereferences its payload: calling it with
+      // `undefined` would throw. `optionalGuard` would return false.
+      // Neither may run for `nextEvents`; both stay candidates.
+      const requiredGuard = vi.fn(
+        (_ctx: Ctx, payload: { code: string }) => payload.code === "go",
       );
       const optionalGuard = vi.fn(
         (_ctx: Ctx, payload: { code: string }) => payload?.code === "go",
@@ -666,7 +672,7 @@ describe("Actor", () => {
         states: {
           idle: {
             on: {
-              defaulted: [{ guard: defaultedGuard, target: "active" }],
+              required: [{ guard: requiredGuard, target: "active" }],
               optional: [{ guard: optionalGuard, target: "active" }],
             },
           },
@@ -687,25 +693,176 @@ describe("Actor", () => {
         mockAdapter as Adapter<Ctx, "idle" | "active">,
       );
 
-      // Evaluating these guards with `undefined` at construction would
-      // hide `optional` (false) and misjudge `defaulted`; neither runs.
-      expect(defaultedGuard).not.toHaveBeenCalled();
+      expect(requiredGuard).not.toHaveBeenCalled();
       expect(optionalGuard).not.toHaveBeenCalled();
-      expect(actor.nextEvents).toEqual(["defaulted", "optional"]);
+      expect(actor.nextEvents).toEqual(["required", "optional"]);
+      expect(requiredGuard).not.toHaveBeenCalled();
+      expect(optionalGuard).not.toHaveBeenCalled();
 
-      // The type system treats a defaulted guard payload as optional, so
-      // `can` needs no payload; at runtime the default applies (also when
-      // `undefined` is passed explicitly).
+      // can(event, payload) is the exact check for payload candidates.
+      expect(actor.can("required", { code: "go" })).toBe(true);
+      expect(actor.can("required", { code: "no" })).toBe(false);
+      expect(actor.can("optional", { code: "go" })).toBe(true);
+      expect(actor.can("optional", { code: "no" })).toBe(false);
+    });
+
+    it("evaluates defaulted payload guards at their default on access", () => {
+      type Ctx = { enabled: boolean };
+
+      const defaultedGuard = vi.fn(
+        (_ctx: Ctx, payload: { code: string } = { code: "go" }) =>
+          payload.code === "go",
+      );
+      const defaultMissGuard = vi.fn(
+        (_ctx: Ctx, payload: { code: string } = { code: "no" }) =>
+          payload.code === "go",
+      );
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            on: {
+              defaulted: [{ guard: defaultedGuard, target: "active" }],
+              defaultMiss: [{ guard: defaultMissGuard, target: "active" }],
+            },
+          },
+          active: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "test-next-events-defaulted",
+          state: "idle",
+          errorMessage: "",
+          context: { enabled: true },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "active">,
+      );
+
+      // Lazy: nothing runs at construction. `Function.length` is 1 for a
+      // defaulted second parameter, so both guards are evaluated with
+      // `undefined` on access (their defaults apply): the common
+      // default-matches guard is preserved, while `defaultMiss` is the
+      // documented tradeoff — hidden here even though can() passes it.
+      expect(defaultedGuard).not.toHaveBeenCalled();
+      expect(defaultMissGuard).not.toHaveBeenCalled();
+      expect(actor.nextEvents).toEqual(["defaulted"]);
+      expect(defaultedGuard).toHaveBeenCalledTimes(1);
+      expect(defaultMissGuard).toHaveBeenCalledTimes(1);
+
       const canDefaulted = actor.can as unknown as (
-        event: "defaulted",
+        event: "defaulted" | "defaultMiss",
         payload?: { code: string },
       ) => boolean;
       expect(canDefaulted("defaulted")).toBe(true);
       expect(canDefaulted("defaulted", undefined)).toBe(true);
-      expect(canDefaulted("defaulted", { code: "go" })).toBe(true);
-      expect(canDefaulted("defaulted", { code: "no" })).toBe(false);
-      expect(actor.can("optional", { code: "go" })).toBe(true);
-      expect(actor.can("optional", { code: "no" })).toBe(false);
+      expect(canDefaulted("defaultMiss")).toBe(false);
+      expect(canDefaulted("defaultMiss", { code: "go" })).toBe(true);
+    });
+
+    it("includes fallback and matching branches, omits all-false context branches", () => {
+      type Ctx = { enabled: boolean };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            on: {
+              blocked: [
+                { guard: (ctx) => ctx.enabled, target: "done" },
+                { guard: (ctx) => ctx.enabled, target: "active" },
+              ],
+              matching: [
+                { guard: (ctx) => ctx.enabled, target: "done" },
+                { guard: (ctx) => !ctx.enabled, target: "active" },
+              ],
+              fallback: [
+                { guard: (ctx) => ctx.enabled, target: "done" },
+                { target: "active" },
+              ],
+              plain: { target: "active" },
+            },
+          },
+          active: {},
+          done: {},
+        },
+      });
+
+      const makeActor = (enabled: boolean) =>
+        createActorFromSnapshot(
+          {
+            id: `test-next-events-branches-${String(enabled)}`,
+            state: "idle",
+            errorMessage: "",
+            context: { enabled },
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+          m,
+          mockAdapter as Adapter<Ctx, "idle" | "active" | "done">,
+        );
+
+      expect(makeActor(false).nextEvents).toEqual([
+        "matching",
+        "fallback",
+        "plain",
+      ]);
+      expect(makeActor(true).nextEvents).toEqual([
+        "blocked",
+        "matching",
+        "fallback",
+        "plain",
+      ]);
+    });
+
+    it("keeps throwing context guards as candidates without throwing from hydration or access", () => {
+      type Ctx = { count: number };
+
+      const throwingGuard = vi.fn((ctx: Ctx) => {
+        ctx.count = 999;
+        throw new Error("guard exploded");
+      });
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            on: {
+              boom: [{ guard: throwingGuard, target: "done" }],
+              ok: { target: "done" },
+            },
+          },
+          done: {},
+        },
+      });
+
+      // Hydration never evaluates the guard, so it cannot throw here.
+      const actor = createActorFromSnapshot(
+        {
+          id: "test-next-events-throwing",
+          state: "idle",
+          errorMessage: "",
+          context: { count: 1 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "done">,
+      );
+
+      expect(throwingGuard).not.toHaveBeenCalled();
+      // Access keeps the event as a candidate and does not throw; the
+      // guard's mutation hit only its cloned context.
+      expect(actor.nextEvents).toEqual(["boom", "ok"]);
+      expect(actor.context).toEqual({ count: 1 });
+      // can() remains the precise check and still propagates the throw.
+      expect(() => actor.can("boom")).toThrow("guard exploded");
+      expect(actor.context).toEqual({ count: 1 });
     });
 
     it("freezes nextEvents at runtime", () => {
@@ -722,10 +879,11 @@ describe("Actor", () => {
         mockAdapter as Adapter<SimpleContext, "idle" | "running">,
       );
 
-      expect(Object.isFrozen(actor.nextEvents)).toBe(true);
-      expect(() => (actor.nextEvents as string[]).push("stop")).toThrow(
-        TypeError,
-      );
+      const firstRead = actor.nextEvents;
+      expect(Object.isFrozen(firstRead)).toBe(true);
+      expect(actor.nextEvents).toBe(firstRead);
+      expect(() => (firstRead as string[]).push("stop")).toThrow(TypeError);
+      expect(actor.nextEvents).toBe(firstRead);
       expect(actor.nextEvents).toEqual(["start"]);
     });
 
@@ -847,6 +1005,56 @@ describe("Actor", () => {
 
       expect(actor.nextEvents).toEqual(["start"]);
       expect(nextActor.nextEvents).toEqual(["stop"]);
+    });
+
+    it("refreshes nextEvents for the returned actor's new context, leaving the old actor unchanged", async () => {
+      type Ctx = { enabled: boolean };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            on: {
+              enable: [
+                { guard: (ctx) => ctx.enabled, target: "blocked" },
+                { target: "enabling" },
+              ],
+              activate: [{ guard: (ctx) => ctx.enabled, target: "done" }],
+            },
+          },
+          enabling: {
+            entry: (ctx) => ({ ...ctx, enabled: true }),
+            onSuccess: { target: "idle" },
+          },
+          blocked: {},
+          done: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "test-next-events-refresh-context",
+          state: "idle",
+          errorMessage: "",
+          context: { enabled: false },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "enabling" | "blocked" | "done">,
+      );
+
+      // `activate` is hidden while disabled; `enable` survives via its
+      // unguarded fallback branch.
+      expect(actor.nextEvents).toEqual(["enable"]);
+
+      const nextActor = await actor.send("enable");
+
+      expect(nextActor.state).toBe("idle");
+      expect(nextActor.context).toEqual({ enabled: true });
+      expect(nextActor.nextEvents).toEqual(["enable", "activate"]);
+      expect(actor.nextEvents).toEqual(["enable"]);
+      expect(actor.context).toEqual({ enabled: false });
     });
   });
 
@@ -1704,8 +1912,8 @@ describe("Actor", () => {
       expect(enabled.can("activate", { code: "no" })).toBe(false);
       expect(disabled.can("activate", { code: "go" })).toBe(false);
       expect(disabled.can("plain")).toBe(true);
-      // nextEvents is structural (guarded events stay listed); can() above
-      // is the precise filter for both contexts.
+      // `activate` is a payload guard, so it stays a candidate in both
+      // contexts; can() above is the precise context+payload filter.
       expect(enabled.nextEvents).toEqual(["activate", "plain"]);
       expect(disabled.nextEvents).toEqual(["activate", "plain"]);
       // can() performs no persistence
@@ -1716,7 +1924,7 @@ describe("Actor", () => {
       expect(sent.can("activate", { code: "go" })).toBe(false);
     });
 
-    it("nextEvents lists context-only guarded events structurally; can() excludes false guards", () => {
+    it("nextEvents omits context-only events whose guard rejects the current context; can() agrees", () => {
       type Ctx = { enabled: boolean };
 
       const m = machine<Ctx>().define({
@@ -1749,7 +1957,7 @@ describe("Actor", () => {
         mockAdapter as Adapter<Ctx, "idle" | "done">,
       );
 
-      expect(actor.nextEvents).toEqual(["go"]);
+      expect(actor.nextEvents).toEqual([]);
       expect(actor.can("go")).toBe(false);
     });
 

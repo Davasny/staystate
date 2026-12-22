@@ -158,16 +158,40 @@ function resolveTransition<TContext, TPayload = undefined, TError = never>(
 }
 
 /**
- * `nextEvents` is structural: the non-empty event names configured on the
- * current state, without evaluating any guard. Guards are written for a
- * concrete payload, so evaluating them here with `undefined` would hide
- * valid payload events (optional-chaining guards return false, defaulted
- * payloads behave differently); `can(event, payload?)` is the precise
- * check. The result is frozen so callers cannot mutate an actor's events.
+ * A guard declaring a second parameter needs a concrete payload, so it must
+ * never be called without one here. `Function.length` counts only the
+ * parameters before the first default or rest parameter, which makes it a
+ * heuristic, not a proof: see `getNextEvents`.
+ */
+function isPayloadDependentGuard(guard: unknown): boolean {
+  return typeof guard === "function" && guard.length > 1;
+}
+
+/**
+ * `nextEvents` — events available from the current state/context, as
+ * candidates. An event is listed when a branch is unguarded, a context-only
+ * guard (`guard.length <= 1`) matches the current context, is a payload
+ * guard (`guard.length > 1`, kept without ever calling it — `can()` with a
+ * payload decides), or a context-only guard throws (kept as a candidate
+ * instead of throwing from this listing; `can()` still propagates). An
+ * event whose branches are all context-only guards returning false is
+ * omitted. Empty event names are omitted. Evaluation is lazy (see the
+ * `nextEvents` getter), each guard gets a cloned context, and the result
+ * is frozen.
+ *
+ * Tradeoff: `Function.length` stops at the first default/rest parameter,
+ * so `(ctx, payload = {...}) => ...` and `(ctx, ...rest) => ...` report
+ * length 1 and are evaluated as context-only with `undefined` (a default
+ * applies). If that default does not match, such an event is omitted even
+ * though `can(event, payload)` could pass; distinguishing them from a
+ * truly context-only `(ctx) => ...` guard would require parsing function
+ * source. Declaring the payload parameter without a default gives
+ * candidate treatment.
  */
 function getNextEvents<TContext, TEvents extends string>(
   states: Record<string, RuntimeStateConfig<TContext>>,
   currentState: string,
+  context: TContext,
 ): TEvents[] {
   const currentStateConfig = getOwn<RuntimeStateConfig<TContext>>(
     states,
@@ -178,9 +202,37 @@ function getNextEvents<TContext, TEvents extends string>(
     return Object.freeze([]) as unknown as TEvents[];
   }
 
-  const nextEvents = Object.keys(currentStateConfig.on).filter(
-    (event) => event.length > 0,
-  ) as TEvents[];
+  const nextEvents: TEvents[] = [];
+
+  for (const event of Object.keys(currentStateConfig.on)) {
+    if (event.length === 0) {
+      continue;
+    }
+
+    const transition = getOwn<
+      EventTransitionDefinition<TContext, string, unknown>
+    >(currentStateConfig.on, event);
+
+    const isAvailable = normalizeTransition(transition).some((branch) => {
+      if (!branch.guard) {
+        return true;
+      }
+
+      if (isPayloadDependentGuard(branch.guard)) {
+        return true;
+      }
+
+      try {
+        return callGuard(branch.guard, context, undefined);
+      } catch {
+        return true;
+      }
+    });
+
+    if (isAvailable) {
+      nextEvents.push(event as TEvents);
+    }
+  }
 
   return Object.freeze(nextEvents) as unknown as TEvents[];
 }
@@ -234,8 +286,8 @@ class ActorImpl<
 {
   readonly id: string;
   readonly state: TStates;
-  readonly nextEvents: TEvents[];
 
+  private nextEventsCache: TEvents[] | undefined;
   private readonly snapshot: Snapshot<TContext, TStates>;
   private readonly machineDefinition: MachineDefinition<
     TContext,
@@ -279,13 +331,9 @@ class ActorImpl<
 
     this.id = snapshot.id;
     this.state = snapshot.state;
-    this.nextEvents = getNextEvents<TContext, TEvents>(
-      machineDefinition.config.states as Record<
-        string,
-        RuntimeStateConfig<TContext>
-      >,
-      this.state,
-    );
+    // No `nextEvents` work here: guards are evaluated lazily on first
+    // access, so hydration/construction never calls a guard (and never
+    // throws because of one).
   }
 
   private get states(): Record<string, RuntimeStateConfig<TContext>> {
@@ -297,6 +345,15 @@ class ActorImpl<
 
   get context(): TContext {
     return cloneValue(this.snapshot.context);
+  }
+
+  get nextEvents(): TEvents[] {
+    this.nextEventsCache ??= getNextEvents<TContext, TEvents>(
+      this.states,
+      this.state,
+      this.snapshot.context,
+    );
+    return this.nextEventsCache;
   }
 
   get errorMessage(): string {
