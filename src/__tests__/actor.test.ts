@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createActorFromSnapshot } from "@/actor.js";
+import { createActorFromSnapshot, runInitialEntry } from "@/actor.js";
+import {
+  ActorConflictError,
+  InvalidSnapshotError,
+  MachineDefinitionError,
+} from "@/errors.js";
 import { machine } from "@/machine.js";
-import type { Adapter, Snapshot } from "@/types.js";
+import type { Adapter, MachineDefinition, Snapshot } from "@/types.js";
 
 describe("Actor", () => {
   // Simple machine for basic tests
@@ -292,7 +297,7 @@ describe("Actor", () => {
         >,
       );
 
-      const newActor = await actor.send("process", {});
+      const newActor = await actor.send("process");
 
       expect(newActor.state).toBe("failed");
       expect(newActor.context).toEqual({ result: null });
@@ -394,7 +399,7 @@ describe("Actor", () => {
         >,
       );
 
-      await expect(actor.send("process", {})).rejects.toThrow("fatal");
+      await expect(actor.send("process")).rejects.toThrow("fatal");
       // Write-ahead: the entering state is persisted even when the entry fails fatal
       expect(mockAdapter.save).toHaveBeenCalledTimes(1);
       expect(savedSnapshots[0]?.state).toBe("processing");
@@ -441,7 +446,7 @@ describe("Actor", () => {
         >,
       );
 
-      const newActor = await actor.send("process", {});
+      const newActor = await actor.send("process");
 
       expect(newActor.context.error).toBe(null);
       expect(savedSnapshots[0]?.errorMessage).toBe("");
@@ -495,7 +500,7 @@ describe("Actor", () => {
         >,
       );
 
-      const newActor = await actor.send("process", {});
+      const newActor = await actor.send("process");
 
       expect(newActor.state).toBe("failed");
       expect(newActor.context.error).toBe(null);
@@ -767,7 +772,7 @@ describe("Actor", () => {
 
       await actor.send("start");
 
-      expect(savedSnapshots[0]?.createdAt).toBe(originalCreatedAt);
+      expect(savedSnapshots[0]?.createdAt).toEqual(originalCreatedAt);
     });
 
     it("updates updatedAt on each transition", async () => {
@@ -793,10 +798,10 @@ describe("Actor", () => {
 
       const savedUpdatedAt = savedSnapshots[0]?.updatedAt;
       expect(savedUpdatedAt).toBeDefined();
-      expect(savedUpdatedAt!.getTime()).toBeGreaterThanOrEqual(
+      expect(savedUpdatedAt?.getTime()).toBeGreaterThanOrEqual(
         beforeSend.getTime(),
       );
-      expect(savedUpdatedAt!.getTime()).toBeLessThanOrEqual(
+      expect(savedUpdatedAt?.getTime()).toBeLessThanOrEqual(
         afterSend.getTime(),
       );
     });
@@ -876,7 +881,7 @@ describe("Actor", () => {
         >,
       );
 
-      await expect(actor.send("fail", {})).rejects.toThrow("Intentional error");
+      await expect(actor.send("fail")).rejects.toThrow("Intentional error");
     });
 
     it("handles self-transitions and re-runs entry", async () => {
@@ -920,6 +925,687 @@ describe("Actor", () => {
       currentActor = await currentActor.send("increment", {});
       expect(currentActor.state).toBe("counting");
       expect(currentActor.context.count).toBe(2);
+    });
+  });
+
+  describe("Chained and initial entries", () => {
+    it("runs payload-free entries chained via onSuccess within one send", async () => {
+      type Ctx = { log: string[] };
+
+      const m = machine<Ctx>().define({
+        initial: "start",
+        states: {
+          start: { on: { go: { target: "first" } } },
+          first: {
+            entry: (ctx, event: { label: string }) => ({
+              log: [...ctx.log, `first:${event.label}`],
+            }),
+            onSuccess: { target: "second" },
+          },
+          second: {
+            entry: (ctx) => ({ log: [...ctx.log, "second"] }),
+            onSuccess: { target: "done" },
+          },
+          done: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "chain-1",
+          state: "start",
+          errorMessage: "",
+          context: { log: [] },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "start" | "first" | "second" | "done">,
+      );
+
+      const result = await actor.send("go", { label: "x" });
+
+      expect(result.state).toBe("done");
+      expect(result.context.log).toEqual(["first:x", "second"]);
+      // Write-ahead before each entry, then the final snapshot; each save
+      // carries the next version (the snapshot had none, i.e. version 0).
+      expect(savedSnapshots.map((s) => s.state)).toEqual([
+        "first",
+        "second",
+        "done",
+      ]);
+      expect(savedSnapshots.map((s) => s.version)).toEqual([1, 2, 3]);
+    });
+
+    it("runs a payload-free entry chained via onError", async () => {
+      type Ctx = { recovered: boolean };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { go: { target: "failing" } } },
+          failing: {
+            entry: () => {
+              throw new Error("nope");
+            },
+            onSuccess: { target: "done" },
+            onError: { target: "recovering" },
+          },
+          recovering: {
+            entry: (_ctx) => ({ recovered: true }),
+            onSuccess: { target: "done" },
+          },
+          done: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "chain-2",
+          state: "idle",
+          errorMessage: "",
+          context: { recovered: false },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "failing" | "recovering" | "done">,
+      );
+
+      const result = await actor.send("go");
+
+      expect(result.state).toBe("done");
+      expect(result.context.recovered).toBe(true);
+      expect(savedSnapshots.map((s) => s.state)).toEqual([
+        "failing",
+        "recovering",
+        "done",
+      ]);
+    });
+
+    it("cuts off entry cycles instead of looping forever", async () => {
+      type Ctx = { n: number };
+      let calls = 0;
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { go: { target: "a" } } },
+          a: {
+            entry: (ctx) => {
+              calls += 1;
+              return ctx;
+            },
+            onSuccess: { target: "b" },
+          },
+          b: {
+            entry: (ctx) => {
+              calls += 1;
+              return ctx;
+            },
+            onSuccess: { target: "a" },
+          },
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "chain-3",
+          state: "idle",
+          errorMessage: "",
+          context: { n: 0 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "a" | "b">,
+      );
+
+      await expect(actor.send("go")).rejects.toThrow(
+        /Entry chain exceeded 100 steps/,
+      );
+      // The cycle guard fires before the 101st entry (and its save) runs.
+      expect(calls).toBe(100);
+    });
+
+    it("runInitialEntry runs the initial payload-free entry and chains", async () => {
+      type Ctx = { ready: boolean };
+      let calls = 0;
+
+      const m = machine<Ctx>().define({
+        initial: "boot",
+        states: {
+          boot: {
+            entry: (_ctx) => {
+              calls += 1;
+              return { ready: true };
+            },
+            onSuccess: { target: "ready" },
+          },
+          ready: {},
+        },
+      });
+
+      const created = createActorFromSnapshot(
+        {
+          id: "chain-4",
+          state: "boot",
+          errorMessage: "",
+          context: { ready: false },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "boot" | "ready">,
+      );
+
+      // Hydration alone never replays the entry.
+      expect(calls).toBe(0);
+
+      const result = await runInitialEntry(created);
+
+      expect(result.state).toBe("ready");
+      expect(result.context.ready).toBe(true);
+      expect(calls).toBe(1);
+    });
+  });
+
+  describe("Context isolation", () => {
+    it("does not leak entry mutations when the entry throws", async () => {
+      type Ctx = { count: number; nested: { flag: boolean } };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { go: { target: "working" } } },
+          working: {
+            entry: (ctx) => {
+              ctx.count = 999;
+              ctx.nested.flag = true;
+              throw new Error("boom");
+            },
+            onSuccess: { target: "done" },
+            onError: { target: "failed" },
+          },
+          done: {},
+          failed: {},
+        },
+      });
+
+      const originalContext: Ctx = { count: 1, nested: { flag: false } };
+      const actor = createActorFromSnapshot(
+        {
+          id: "iso-1",
+          state: "idle",
+          errorMessage: "",
+          context: originalContext,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "working" | "done" | "failed">,
+      );
+
+      const result = await actor.send("go");
+
+      expect(result.state).toBe("failed");
+      expect(result.context).toEqual({ count: 1, nested: { flag: false } });
+      expect(actor.context).toEqual({ count: 1, nested: { flag: false } });
+      expect(originalContext).toEqual({ count: 1, nested: { flag: false } });
+    });
+
+    it("does not let callers mutate actor state through actor.context", async () => {
+      type Ctx = { count: number };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { bump: { target: "bumping" } } },
+          bumping: {
+            entry: (ctx) => ({ count: ctx.count + 1 }),
+            onSuccess: { target: "idle" },
+          },
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "iso-2",
+          state: "idle",
+          errorMessage: "",
+          context: { count: 5 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "bumping">,
+      );
+
+      actor.context.count = 999;
+
+      const result = await actor.send("bump");
+      expect(result.context.count).toBe(6);
+      expect(actor.context.count).toBe(5);
+    });
+
+    it("guards cannot mutate the working context", async () => {
+      type Ctx = { count: number };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            on: {
+              go: [
+                {
+                  guard: (ctx) => {
+                    ctx.count = 999;
+                    return false;
+                  },
+                  target: "other",
+                },
+                { target: "done" },
+              ],
+            },
+          },
+          other: {},
+          done: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "iso-3",
+          state: "idle",
+          errorMessage: "",
+          context: { count: 1 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "other" | "done">,
+      );
+
+      const result = await actor.send("go");
+
+      expect(result.state).toBe("done");
+      expect(result.context.count).toBe(1);
+    });
+  });
+
+  describe("Guard failures vs entry failures, observers, can(), errorMessage", () => {
+    it("propagates onSuccess guard exceptions without onError or onActorError", async () => {
+      type Ctx = { n: number };
+      const onActorError = vi.fn();
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { go: { target: "working" } } },
+          working: {
+            entry: (ctx) => ctx,
+            onSuccess: [
+              {
+                guard: () => {
+                  throw new Error("guard exploded");
+                },
+                target: "done",
+              },
+            ],
+            onError: { target: "failed" },
+          },
+          done: {},
+          failed: {},
+        },
+        onActorError,
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "guard-1",
+          state: "idle",
+          errorMessage: "",
+          context: { n: 0 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "working" | "done" | "failed">,
+      );
+
+      await expect(actor.send("go")).rejects.toThrow("guard exploded");
+      expect(onActorError).not.toHaveBeenCalled();
+      // Only the write-ahead entering state was persisted.
+      expect(savedSnapshots.map((s) => s.state)).toEqual(["working"]);
+    });
+
+    it("swallows a rejecting async onActorError and still handles onError", async () => {
+      type Ctx = { n: number };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: { on: { go: { target: "working" } } },
+          working: {
+            entry: () => {
+              throw new Error("entry failed");
+            },
+            onSuccess: { target: "done" },
+            onError: { target: "failed" },
+          },
+          done: {},
+          failed: {},
+        },
+        onActorError: async () => {
+          throw new Error("logger rejected");
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "guard-2",
+          state: "idle",
+          errorMessage: "",
+          context: { n: 0 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "working" | "done" | "failed">,
+      );
+
+      const result = await actor.send("go");
+
+      expect(result.state).toBe("failed");
+      expect(result.errorMessage).toBe("entry failed");
+      expect(savedSnapshots.at(-1)?.errorMessage).toBe("entry failed");
+    });
+
+    it("can() evaluates guards with and without payloads", async () => {
+      type Ctx = { enabled: boolean };
+
+      // The guard payload is the target entry's payload: `active` requires
+      // `{ code }`, so `can`/`send` require it too — no arity guessing.
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            on: {
+              activate: [
+                {
+                  guard: (ctx, payload: { code: string }) =>
+                    ctx.enabled && payload.code === "go",
+                  target: "active",
+                },
+              ],
+              plain: { target: "blocked" },
+            },
+          },
+          active: {
+            entry: (ctx, _event: { code: string }) => ctx,
+            onSuccess: { target: "activated" },
+          },
+          activated: {},
+          blocked: {},
+        },
+      });
+
+      type States = "idle" | "active" | "activated" | "blocked";
+      const disabled = createActorFromSnapshot(
+        {
+          id: "can-1",
+          state: "idle",
+          errorMessage: "",
+          context: { enabled: false },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, States>,
+      );
+      const enabled = createActorFromSnapshot(
+        {
+          id: "can-2",
+          state: "idle",
+          errorMessage: "",
+          context: { enabled: true },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, States>,
+      );
+
+      expect(enabled.can("activate", { code: "go" })).toBe(true);
+      expect(enabled.can("activate", { code: "no" })).toBe(false);
+      expect(disabled.can("activate", { code: "go" })).toBe(false);
+      expect(disabled.can("plain")).toBe(true);
+      // nextEvents evaluates guards with an undefined payload: the enabled
+      // guard throws (listed), the disabled one short-circuits to false.
+      expect(enabled.nextEvents).toEqual(["activate", "plain"]);
+      expect(disabled.nextEvents).toEqual(["plain"]);
+      // can() performs no persistence
+      expect(mockAdapter.save).not.toHaveBeenCalled();
+
+      const sent = await enabled.send("activate", { code: "go" });
+      expect(sent.state).toBe("activated");
+      expect(sent.can("activate", { code: "go" })).toBe(false);
+    });
+
+    it("nextEvents excludes context-only guards that return false", () => {
+      type Ctx = { enabled: boolean };
+
+      const m = machine<Ctx>().define({
+        initial: "idle",
+        states: {
+          idle: {
+            on: {
+              go: [
+                {
+                  guard: (ctx) => ctx.enabled,
+                  target: "done",
+                },
+              ],
+            },
+          },
+          done: {},
+        },
+      });
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "can-3",
+          state: "idle",
+          errorMessage: "",
+          context: { enabled: false },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        m,
+        mockAdapter as Adapter<Ctx, "idle" | "done">,
+      );
+
+      expect(actor.nextEvents).toEqual([]);
+      expect(actor.can("go")).toBe(false);
+    });
+
+    it("rejects snapshots whose state is not in the machine", () => {
+      expect(() =>
+        createActorFromSnapshot(
+          {
+            id: "bad-1",
+            state: "nonexistent",
+            errorMessage: "",
+            context: { n: 0 },
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          } as Snapshot<unknown, string>,
+          simpleMachine as unknown as MachineDefinition<
+            unknown,
+            string,
+            never,
+            unknown
+          >,
+          mockAdapter,
+        ),
+      ).toThrow(InvalidSnapshotError);
+    });
+
+    it("send rejects unknown targets from hand-built definitions", async () => {
+      type Ctx = { n: number };
+
+      const handBuilt = {
+        config: {
+          initial: "idle",
+          states: {
+            idle: { on: { go: { target: "ghost" } } },
+            done: {},
+          },
+        },
+        _types: {},
+      } as unknown as MachineDefinition<Ctx, "idle" | "done", "go", unknown>;
+
+      const actor = createActorFromSnapshot(
+        {
+          id: "bad-2",
+          state: "idle",
+          errorMessage: "",
+          context: { n: 0 },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        handBuilt,
+        mockAdapter as Adapter<Ctx, "idle" | "done">,
+      );
+
+      await expect(actor.send("go")).rejects.toThrow(MachineDefinitionError);
+      expect(mockAdapter.save).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("Interrupted entries, stale claims, persistence failure", () => {
+    type Ctx = { n: number };
+    type States = "idle" | "working" | "done";
+
+    let entryCalls = 0;
+    let shouldFail = false;
+
+    const m = machine<Ctx>().define({
+      initial: "idle",
+      states: {
+        idle: { on: { go: { target: "working" } } },
+        working: {
+          entry: (ctx) => {
+            entryCalls += 1;
+            if (shouldFail) {
+              throw new Error("interrupted");
+            }
+            return { n: ctx.n + 1 };
+          },
+          on: { recover: { target: "done" } },
+          onSuccess: { target: "done" },
+        },
+        done: {},
+      },
+    });
+
+    const idleSnapshot = (id: string): Snapshot<Ctx, States> => ({
+      id,
+      state: "idle",
+      errorMessage: "",
+      context: { n: 0 },
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      version: 0,
+    });
+
+    beforeEach(() => {
+      entryCalls = 0;
+      shouldFail = false;
+    });
+
+    it("does not replay an interrupted entry on hydration; recovery is manual", async () => {
+      shouldFail = true;
+      const actor = createActorFromSnapshot(
+        idleSnapshot("recover-1"),
+        m,
+        mockAdapter as Adapter<Ctx, States>,
+      );
+
+      await expect(actor.send("go")).rejects.toThrow("interrupted");
+      expect(entryCalls).toBe(1);
+      // Write-ahead persisted the entering state before the entry ran.
+      expect(savedSnapshots.map((s) => [s.state, s.version])).toEqual([
+        ["working", 1],
+      ]);
+
+      const hydrated = createActorFromSnapshot(
+        savedSnapshots[0] as Snapshot<Ctx, States>,
+        m,
+        mockAdapter as Adapter<Ctx, States>,
+      );
+      expect(hydrated.state).toBe("working");
+      expect(entryCalls).toBe(1); // not replayed
+
+      const recovered = await hydrated.send("recover");
+      expect(recovered.state).toBe("done");
+      expect(entryCalls).toBe(1);
+    });
+
+    it("a stale actor conflicts on the write-ahead save, before entry side effects", async () => {
+      let stored = idleSnapshot("stale-1");
+      const casAdapter: Adapter<Ctx, States> = {
+        load: vi.fn(async () => stored),
+        create: vi.fn(async () => stored),
+        save: vi.fn(async (snapshot) => {
+          const expectedVersion = (snapshot.version ?? 0) - 1;
+          if (stored.version !== expectedVersion) {
+            throw new ActorConflictError(
+              snapshot.id,
+              expectedVersion,
+              stored.version,
+            );
+          }
+          stored = { ...snapshot, context: { ...snapshot.context } };
+        }),
+      };
+
+      const first = createActorFromSnapshot(
+        idleSnapshot("stale-1"),
+        m,
+        casAdapter,
+      );
+      const stale = createActorFromSnapshot(
+        idleSnapshot("stale-1"),
+        m,
+        casAdapter,
+      );
+
+      await first.send("go");
+      expect(entryCalls).toBe(1);
+      expect(stored).toMatchObject({ state: "done", version: 2 });
+
+      await expect(stale.send("go")).rejects.toThrow(ActorConflictError);
+      expect(entryCalls).toBe(1); // entry never ran for the stale actor
+      expect(stored).toMatchObject({ state: "done", version: 2 });
+    });
+
+    it("does not run entry when persisting the entering state fails", async () => {
+      const failingAdapter: Adapter<Ctx, States> = {
+        load: vi.fn(async () => null),
+        create: vi.fn(async () => idleSnapshot("disk-1")),
+        save: vi.fn(async () => {
+          throw new Error("disk full");
+        }),
+      };
+      const actor = createActorFromSnapshot(
+        idleSnapshot("disk-1"),
+        m,
+        failingAdapter,
+      );
+
+      await expect(actor.send("go")).rejects.toThrow("disk full");
+      expect(entryCalls).toBe(0);
     });
   });
 });

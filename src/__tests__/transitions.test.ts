@@ -415,7 +415,7 @@ describe("Transition Flows", () => {
           on: {
             check_wfirma_state: [
               {
-                guard: (ctx, payload) =>
+                guard: (ctx, payload: { wfirmaState: "draft" | "accepted" }) =>
                   ctx.attempts < 3 && payload.wfirmaState === "draft",
                 target: "checking_wfirma_state",
               },

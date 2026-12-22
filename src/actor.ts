@@ -1,10 +1,11 @@
+import { InvalidSnapshotError, MachineDefinitionError } from "./errors.js";
 import type {
   Actor as ActorInterface,
+  ActorSendArgs,
   Adapter,
   ErrorTransitionDefinition,
   EventTransitionDefinition,
   MachineDefinition,
-  PayloadForEvent,
   Snapshot,
   SuccessTransitionDefinition,
   TransitionBranch,
@@ -17,10 +18,50 @@ type RuntimeStateConfig<TContext> = {
   onError?: ErrorTransitionDefinition<TContext, string>;
 };
 
-function isPayloadAwareGuard<TContext, TPayload = undefined, TError = never>(
-  branch: TransitionBranch<TContext, string, TPayload, TError>,
-): boolean {
-  return (branch.guard?.length ?? 0) > 1;
+/**
+ * Maximum number of entry executions chained inside a single `send` (or a
+ * single initial-entry run at creation). Chained entries are how
+ * `onSuccess`/`onError` targets continue executing, so a configuration that
+ * loops forever without an external event is cut off here instead of
+ * spinning indefinitely.
+ */
+const MAX_ENTRY_CHAIN_STEPS = 100;
+
+/**
+ * Deep-clone plain data (plain objects, arrays, Dates, Maps, Sets) so that
+ * guards, entries, observers, and callers holding an actor cannot mutate
+ * each other's context. Non-plain values (class instances, functions) are
+ * passed by reference — persisted contexts are plain data by construction.
+ */
+function cloneValue<T>(value: T): T {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime()) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneValue(item)) as T;
+  }
+  if (value instanceof Map) {
+    return new Map(
+      [...value.entries()].map(([k, v]) => [cloneValue(k), cloneValue(v)]),
+    ) as T;
+  }
+  if (value instanceof Set) {
+    return new Set([...value.values()].map((item) => cloneValue(item))) as T;
+  }
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype === Object.prototype || prototype === null) {
+    const result: Record<string, unknown> = {};
+    for (const [key, entryValue] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
+      result[key] = cloneValue(entryValue);
+    }
+    return result as T;
+  }
+  return value;
 }
 
 function normalizeTransition<TContext, TPayload = undefined, TError = never>(
@@ -38,6 +79,18 @@ function normalizeTransition<TContext, TPayload = undefined, TError = never>(
     : [transition as TransitionBranch<TContext, string, TPayload, TError>];
 }
 
+function callGuard(guard: unknown, context: unknown, value: unknown): boolean {
+  const fn = guard as (ctx: unknown, value: unknown) => boolean;
+  return Boolean(fn(cloneValue(context), cloneValue(value)));
+}
+
+/**
+ * Resolve the first matching branch. Guards receive clones, so a guard that
+ * mutates its arguments cannot corrupt the working context.
+ *
+ * Guard exceptions propagate to the caller unchanged: a throwing guard is
+ * never treated as an entry failure.
+ */
 function resolveTransition<TContext, TPayload = undefined, TError = never>(
   transition:
     | { target: string }
@@ -51,14 +104,7 @@ function resolveTransition<TContext, TPayload = undefined, TError = never>(
       return branch;
     }
 
-    const matches =
-      value === undefined
-        ? (branch.guard as (ctx: TContext) => boolean)(ctx)
-        : (
-            branch.guard as (ctx: TContext, value: TPayload | TError) => boolean
-          )(ctx, value);
-
-    if (matches) {
+    if (callGuard(branch.guard, ctx, value)) {
       return branch;
     }
   }
@@ -66,6 +112,13 @@ function resolveTransition<TContext, TPayload = undefined, TError = never>(
   return undefined;
 }
 
+/**
+ * `nextEvents` semantics: an event is listed when at least one branch is
+ * unguarded, its guard returns true for the current context (evaluated with
+ * an `undefined` payload), or its guard throws (it may need a payload).
+ * Guards are never classified by inspecting the function — `can()` with a
+ * concrete payload gives the exact answer.
+ */
 function getNextEvents<TContext, TEvents extends string>(
   states: Record<string, RuntimeStateConfig<TContext>>,
   currentState: string,
@@ -87,11 +140,11 @@ function getNextEvents<TContext, TEvents extends string>(
         return true;
       }
 
-      if (isPayloadAwareGuard(branch)) {
+      try {
+        return callGuard(branch.guard, context, undefined);
+      } catch {
         return true;
       }
-
-      return (branch.guard as (ctx: TContext) => boolean)(context);
     });
 
     if (isAvailable) {
@@ -118,6 +171,30 @@ export function createActorFromSnapshot<
   return new ActorImpl(snapshot, machineDefinition, adapter);
 }
 
+/**
+ * Runs the initial state's entry (if any) for a freshly created actor.
+ * Built-in bound machines call this from `createActor`; it is exported for
+ * custom adapters that want the same behaviour. Initial entries run
+ * without a payload, then chain through `onSuccess`/`onError` like any
+ * other entry. If the entry fails without a matching `onError`, this
+ * rejects and the persisted snapshot remains in the initial entry state —
+ * recover with an explicit event defined on that state, never by replaying
+ * creation automatically.
+ */
+export async function runInitialEntry<
+  TContext,
+  TStates extends string,
+  TEvents extends string,
+  TStateNodes,
+>(
+  actor: ActorInterface<TContext, TStates, TEvents, TStateNodes>,
+): Promise<ActorInterface<TContext, TStates, TEvents, TStateNodes>> {
+  if (actor instanceof ActorImpl) {
+    return actor.runInitialEntry();
+  }
+  return actor;
+}
+
 class ActorImpl<
   TContext,
   TStates extends string,
@@ -127,7 +204,6 @@ class ActorImpl<
 {
   readonly id: string;
   readonly state: TStates;
-  readonly context: TContext;
   readonly nextEvents: TEvents[];
 
   private readonly snapshot: Snapshot<TContext, TStates>;
@@ -149,140 +225,238 @@ class ActorImpl<
     >,
     adapter: Adapter<TContext, TStates>,
   ) {
-    this.snapshot = snapshot;
+    const states = machineDefinition.config.states as Record<string, unknown>;
+    if (
+      !snapshot ||
+      typeof snapshot !== "object" ||
+      typeof snapshot.state !== "string" ||
+      !Object.hasOwn(states, snapshot.state)
+    ) {
+      throw new InvalidSnapshotError(
+        `Snapshot for actor "${String(snapshot?.id)}" has unknown state "${String(snapshot?.state)}"`,
+      );
+    }
+
+    this.snapshot = {
+      ...snapshot,
+      errorMessage: snapshot.errorMessage ?? "",
+      context: cloneValue(snapshot.context),
+      createdAt: cloneValue(snapshot.createdAt),
+      updatedAt: cloneValue(snapshot.updatedAt),
+    };
     this.machineDefinition = machineDefinition;
     this.adapter = adapter;
 
     this.id = snapshot.id;
     this.state = snapshot.state;
-    this.context = snapshot.context;
     this.nextEvents = getNextEvents<TContext, TEvents>(
-      this.machineDefinition.config.states as Record<
+      machineDefinition.config.states as Record<
         string,
         RuntimeStateConfig<TContext>
       >,
       this.state,
-      this.context,
+      this.snapshot.context,
     );
   }
 
-  send = async <E extends TEvents>(
-    ...args: PayloadForEvent<TStateNodes, E & string> extends undefined
-      ? [event: E]
-      : [event: E, payload: PayloadForEvent<TStateNodes, E & string>]
-  ): Promise<ActorInterface<TContext, TStates, TEvents, TStateNodes>> => {
-    const [event, payload] = args as [E, unknown];
-    const states = this.machineDefinition.config.states as Record<
+  private get states(): Record<string, RuntimeStateConfig<TContext>> {
+    return this.machineDefinition.config.states as Record<
       string,
       RuntimeStateConfig<TContext>
     >;
-    const currentStateConfig = states[this.state];
+  }
 
-    // Check if event is handled in current state
+  get context(): TContext {
+    return cloneValue(this.snapshot.context);
+  }
+
+  get errorMessage(): string {
+    return this.snapshot.errorMessage ?? "";
+  }
+
+  can = <E extends TEvents>(
+    ...args: ActorSendArgs<TStateNodes, E & string>
+  ): boolean => {
+    const [event, payload] = args as [E, unknown];
+    const transition = this.states[this.state]?.on?.[event as string];
+    if (!transition) {
+      return false;
+    }
+
+    return (
+      resolveTransition(transition, this.snapshot.context, payload) !==
+      undefined
+    );
+  };
+
+  send = async <E extends TEvents>(
+    ...args: ActorSendArgs<TStateNodes, E & string>
+  ): Promise<ActorInterface<TContext, TStates, TEvents, TStateNodes>> => {
+    const [event, payload] = args as unknown as [E, unknown];
+    const currentStateConfig = this.states[this.state];
+
+    // Check if event is handled in current state. Guard exceptions
+    // propagate: they are not entry failures and nothing is persisted yet.
     const transition = currentStateConfig?.on?.[event as string];
     const targetTransition = resolveTransition(
       transition,
-      this.context,
+      this.snapshot.context,
       payload,
     );
     if (!targetTransition) {
-      // Unhandled event = no-op, return same actor
+      // Unhandled event = no-op, return same actor. Use `can()` to check
+      // beforehand when a silent no-op would hide a bug.
       return this;
     }
 
-    const targetStateName = targetTransition.target;
+    return this.executeChain(targetTransition.target, payload);
+  };
 
-    const targetStateConfig = states[targetStateName];
+  async runInitialEntry(): Promise<
+    ActorInterface<TContext, TStates, TEvents, TStateNodes>
+  > {
+    if (!this.states[this.state]?.entry) {
+      return this;
+    }
 
-    // Optimistic-concurrency version: each save below writes the next
-    // version, so version-aware adapters can compare-and-swap on it and
-    // reject stale writers (see Snapshot.version in types.ts).
+    return this.executeChain(this.state, undefined);
+  }
+
+  /**
+   * Execute an entry chain starting at `target`.
+   *
+   * The first entry receives `payload`; every chained entry (reached via
+   * `onSuccess`/`onError`) receives `undefined` — the type system rejects
+   * chained targets whose entry requires a payload. Before each entry runs,
+   * the entering state is persisted with the next snapshot version
+   * (write-ahead): built-in adapters compare-and-swap on that version, so a
+   * stale actor fails with `ActorConflictError` before any entry side
+   * effect runs, and an interrupted entry leaves the entering state
+   * persisted for explicit recovery via events defined on that state.
+   *
+   * Entry failures are handled by `onError` (firing `onActorError` once);
+   * exceptions from `onSuccess` guards are separate and propagate without
+   * triggering `onError`/`onActorError`. If no `onSuccess` branch matches,
+   * the actor rests in the entry state (its entry has run exactly once).
+   */
+  private async executeChain(
+    target: string,
+    payload: unknown,
+  ): Promise<ActorInterface<TContext, TStates, TEvents, TStateNodes>> {
     let version = this.snapshot.version ?? 0;
+    let context = cloneValue(this.snapshot.context);
+    let errorMessage = this.snapshot.errorMessage ?? "";
+    let currentTarget = target;
+    let currentPayload = cloneValue(payload);
+    let entrySteps = 0;
 
-    let newContext = this.context;
-    let finalState = targetStateName as TStates;
-    let errorMessage = this.snapshot.errorMessage;
+    for (;;) {
+      const targetConfig = this.states[currentTarget];
+      if (!targetConfig) {
+        throw new MachineDefinitionError(
+          `Transition targets unknown state "${currentTarget}"`,
+        );
+      }
 
-    // Execute entry function if defined
-    if (targetStateConfig?.entry) {
-      // persist the entering state before running the entry
+      if (!targetConfig.entry) {
+        break;
+      }
+
+      entrySteps += 1;
+      if (entrySteps > MAX_ENTRY_CHAIN_STEPS) {
+        throw new MachineDefinitionError(
+          `Entry chain exceeded ${MAX_ENTRY_CHAIN_STEPS} steps while entering state "${currentTarget}": possible entry cycle without an external event`,
+        );
+      }
+
+      // Persist the entering state before running the entry. This is the
+      // optimistic-concurrency gate: with a version-aware adapter, a stale
+      // actor conflicts here, before the entry's side effects can run twice.
       version += 1;
       await this.adapter.save({
         id: this.id,
-        state: targetStateName as TStates,
+        state: currentTarget as TStates,
         errorMessage: "",
-        context: this.context,
-        createdAt: this.snapshot.createdAt,
+        context: cloneValue(context),
+        createdAt: cloneValue(this.snapshot.createdAt),
         updatedAt: new Date(),
         version,
       });
 
+      const entryContext = cloneValue(context);
+      let result: TContext | undefined;
       try {
-        const result = targetStateConfig.entry(this.context, payload);
-        newContext = result instanceof Promise ? await result : result;
-        errorMessage = "";
-
-        // On success, transition to onSuccess target
-        if (targetStateConfig.onSuccess) {
-          finalState = (resolveTransition(
-            targetStateConfig.onSuccess,
-            newContext,
-          )?.target ?? targetStateName) as TStates;
-        }
+        result = await targetConfig.entry(
+          entryContext,
+          cloneValue(currentPayload),
+        );
       } catch (error) {
-        const onActorError = this.machineDefinition.config.onActorError;
-        if (onActorError) {
-          try {
-            onActorError({
-              id: this.id,
-              state: targetStateName as TStates,
-              error,
-              context: this.context,
-            });
-          } catch {
-            // Observability hooks must not break state transitions.
-          }
+        try {
+          // Awaited so async rejections are isolated too: observability
+          // hooks must not break state transitions.
+          await this.machineDefinition.config.onActorError?.({
+            id: this.id,
+            state: currentTarget as TStates,
+            error,
+            context: cloneValue(context),
+          });
+        } catch {
+          // Swallowed on purpose (see above).
         }
 
-        // On error, transition to onError target if defined
-        if (targetStateConfig.onError) {
-          const errorTransition = resolveTransition(
-            targetStateConfig.onError,
-            this.context,
-            error,
-          );
-
-          if (errorTransition) {
-            errorMessage = getErrorMessage(error);
-            finalState = errorTransition.target as TStates;
-          } else {
-            throw error;
-          }
-        } else {
-          // No onError defined - re-throw the error
+        if (!targetConfig.onError) {
           throw error;
         }
+        // Guard exceptions here propagate as themselves, not as entry errors.
+        const errorTransition = resolveTransition(
+          targetConfig.onError,
+          context,
+          error,
+        );
+        if (!errorTransition) {
+          throw error;
+        }
+
+        errorMessage = getErrorMessage(error);
+        currentTarget = errorTransition.target;
+        currentPayload = undefined;
+        continue;
       }
+
+      // Entry succeeded. An entry returning `undefined` (void entries)
+      // keeps the context it was given, including any mutations it made to
+      // its isolated copy; a returned context is cloned before use.
+      context = cloneValue(result === undefined ? entryContext : result);
+      errorMessage = "";
+
+      // onSuccess guard exceptions propagate from here — they are outside
+      // the entry try/catch above, so they never trigger onError.
+      const successTransition = targetConfig.onSuccess
+        ? resolveTransition(targetConfig.onSuccess, context, undefined)
+        : undefined;
+      if (!successTransition) {
+        break;
+      }
+
+      currentTarget = successTransition.target;
+      currentPayload = undefined;
     }
 
-    // Create new snapshot
     version += 1;
     const newSnapshot: Snapshot<TContext, TStates> = {
       id: this.id,
-      state: finalState,
+      state: currentTarget as TStates,
       errorMessage,
-      context: newContext,
-      createdAt: this.snapshot.createdAt,
+      context: cloneValue(context),
+      createdAt: cloneValue(this.snapshot.createdAt),
       updatedAt: new Date(),
       version,
     };
 
-    // Persist via adapter
     await this.adapter.save(newSnapshot);
 
-    // Return new Actor instance (immutable)
     return new ActorImpl(newSnapshot, this.machineDefinition, this.adapter);
-  };
+  }
 }
 
 function getErrorMessage(error: unknown): string {

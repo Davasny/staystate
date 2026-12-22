@@ -1,4 +1,4 @@
-import { createActorFromSnapshot } from "@/actor.js";
+import { createActorFromSnapshot, runInitialEntry } from "@/actor.js";
 import { InvalidSnapshotError } from "@/errors.js";
 import type {
   Actor,
@@ -60,20 +60,10 @@ export class BoundMachineImpl<
       this.adapter,
     );
 
-    // Actor implementations may support running a payload-free entry on
-    // the initial state at creation time. Detect it structurally so this
-    // binding works with any conforming actor factory.
-    const runInitialEntry = (actor as { runInitialEntry?: unknown })
-      .runInitialEntry;
-    if (typeof runInitialEntry === "function") {
-      return await (
-        runInitialEntry as () => Promise<
-          Actor<TContext, TStates, TEvents, TStateNodes>
-        >
-      ).call(actor);
-    }
-
-    return actor;
+    // `createActorFromSnapshot` always returns the built-in actor, so the
+    // typed helper runs the initial state's payload-free entry (if any).
+    // `getActor` below deliberately does not: hydration never replays entry.
+    return runInitialEntry(actor);
   }
 
   async getActor(
