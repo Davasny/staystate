@@ -1,7 +1,7 @@
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { withDrizzleSQLite } from "@/adapters/drizzle/sqlite.js";
-import { ActorAlreadyExistsError } from "@/errors.js";
+import { ActorAlreadyExistsError, AdapterConfigError } from "@/errors.js";
 import { machine } from "@/machine.js";
 
 // Define a test table using SQLite types
@@ -78,7 +78,9 @@ function createMockDb() {
       set: vi.fn().mockImplementation((data: Record<string, unknown>) => ({
         where: vi.fn().mockImplementation(() => {
           updatedData = { set: data, id: "" };
-          return Promise.resolve();
+          return Object.assign(Promise.resolve(), {
+            returning: vi.fn(() => Promise.resolve([{ id: "sub_123" }])),
+          });
         }),
       })),
     }),
@@ -239,7 +241,11 @@ describe("withDrizzleSQLite() - SQLite", () => {
           set: vi.fn().mockImplementation((data: Record<string, unknown>) => ({
             where: vi.fn().mockImplementation(() => {
               updateCalls.push({ set: data });
-              return Promise.resolve();
+              return Object.assign(Promise.resolve(), {
+                returning: vi.fn(() =>
+                  Promise.resolve([{ id: "sub_persist" }]),
+                ),
+              });
             }),
           })),
         }),
@@ -275,6 +281,29 @@ describe("withDrizzleSQLite() - SQLite", () => {
         count: 1,
       });
     });
+
+    it("an update with no affected-row proof is refused", async () => {
+      const unverifiableMockDb = {
+        ...mockDb,
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockImplementation(() => ({
+            where: vi.fn().mockImplementation(() => Promise.resolve()),
+          })),
+        }),
+      };
+      const boundMachine = withDrizzleSQLite(testMachine, {
+        db: unverifiableMockDb,
+        table: subscriptionsTable,
+      });
+
+      const actor = await boundMachine.createActor("sub_1", {
+        count: 0,
+        name: null,
+      });
+      await expect(actor.send("activate", { name: "Ada" })).rejects.toThrow(
+        AdapterConfigError,
+      );
+    });
   });
 });
 
@@ -286,5 +315,25 @@ describe("SQLite Type validation", () => {
     });
 
     expect(_boundMachine).toBeDefined();
+  });
+
+  it("rejects a table missing the version column at compile time", () => {
+    const noVersionTable = sqliteTable("no_version", {
+      id: text("id").primaryKey(),
+      state: text("state").notNull(),
+      errorMessage: text("error_message").notNull(),
+      createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+      updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+      count: integer("count").notNull(),
+      name: text("name"),
+    });
+
+    expect(() =>
+      // @ts-expect-error missing the required version system column
+      withDrizzleSQLite(testMachine, {
+        db: createMockDb(),
+        table: noVersionTable,
+      }),
+    ).toThrow(AdapterConfigError);
   });
 });

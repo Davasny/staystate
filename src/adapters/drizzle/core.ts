@@ -81,7 +81,41 @@ export type ValidateSystemColumns<TTable> =
 
 type UpdateQuery = Promise<unknown> & {
   returning?: (selection: unknown) => Promise<unknown[]>;
+  // Some drivers (better-sqlite3) return their result synchronously.
+  run?: () => unknown;
 };
+
+/**
+ * Extract a verified affected-row count from a `run()` result
+ * (better-sqlite3 `changes`, libsql `rowsAffected`, pg `rowCount`).
+ * Returns `undefined` when the result reports no usable count.
+ */
+function reportedAffectedRows(result: unknown): number | undefined {
+  if (!result || typeof result !== "object") {
+    return undefined;
+  }
+  const record = result as Record<string, unknown>;
+  for (const key of ["changes", "rowsAffected", "rowCount"] as const) {
+    const value = record[key];
+    if (
+      typeof value === "number" &&
+      Number.isSafeInteger(value) &&
+      value >= 0
+    ) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function unverifiableUpdateError(): AdapterConfigError {
+  return new AdapterConfigError(
+    "Drizzle update must verify affected rows via returning() or run() " +
+      "(reporting changes/rowsAffected/rowCount) so compare-and-swap saves " +
+      "can confirm the row was updated; this driver/build reports neither, " +
+      "so the save was refused instead of assuming success.",
+  );
+}
 
 /**
  * Minimal database interface needed by the adapter
@@ -191,10 +225,33 @@ function parseStoredVersion(id: string, value: unknown): number {
   if (value === undefined || value === null) {
     return 0;
   }
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-    throw invalidSnapshot(id, "version must be a non-negative integer");
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw invalidSnapshot(id, "version must be a non-negative safe integer");
   }
   return value;
+}
+
+/**
+ * The version a `save` writes: the snapshot's version is the *new* stored
+ * version, so it must be at least 1 (version 0 is the freshly-created
+ * state and has no predecessor to compare-and-swap against — saving it
+ * would reset the stored version without a bump). A legacy snapshot with
+ * no version is treated as the successor of version 0, upgrading a
+ * pre-version stored row exactly once.
+ */
+function versionToWrite(id: string, version: number | undefined): number {
+  if (version === undefined) {
+    return 1;
+  }
+  if (!Number.isSafeInteger(version) || version < 0) {
+    throw new TypeError(
+      `Snapshot version for actor "${id}" must be a non-negative safe integer`,
+    );
+  }
+  if (version === 0) {
+    throw new ActorConflictError(id);
+  }
+  return version;
 }
 
 function isUniqueViolation(error: unknown): boolean {
@@ -261,13 +318,15 @@ export interface DrizzleAdapterConfig<TTable extends DrizzleTable> {
  * Creates a Drizzle adapter that implements the Adapter interface.
  *
  * Concurrency: rows carry a `version` column starting at 0. Creating is a
- * single INSERT, so a duplicate id surfaces from the primary-key
- * constraint as `ActorAlreadyExistsError`. Saving a versioned snapshot
- * updates `WHERE id = ? AND version = ?` (expected = new version - 1) and
- * checks the affected row via `RETURNING` where the driver supports it,
- * so stale writers get `ActorConflictError`. Snapshots with no version
- * (legacy direct `save` calls) are written unconditionally, incrementing
- * the stored version in SQL.
+ * single INSERT; a unique violation is mapped to `ActorAlreadyExistsError`
+ * only when a row with that id actually exists, so unique context columns
+ * surface their original error instead. Saving updates
+ * `WHERE id = ? AND coalesce(version, 0) = ?` (expected = new version - 1)
+ * and requires a verified affected row — via `RETURNING` or a `run()`
+ * row count — so stale writers get `ActorConflictError` and drivers that
+ * report neither are refused with `AdapterConfigError` before the update
+ * runs. `save` expects the successor version (at least 1); a legacy
+ * snapshot without a version is treated as the successor of 0.
  */
 export class DrizzleAdapter<
   TContext,
@@ -376,7 +435,18 @@ export class DrizzleAdapter<
       await this.db.insert(this.table).values(insertData);
     } catch (error) {
       if (isUniqueViolation(error)) {
-        throw new ActorAlreadyExistsError(id);
+        // Only a duplicate *id* is ActorAlreadyExistsError. A unique
+        // context column failing for a fresh id keeps the original
+        // driver error, so callers can tell the two apart.
+        let existing: Snapshot<TContext, TStates> | null = null;
+        try {
+          existing = await this.load(id);
+        } catch {
+          existing = null;
+        }
+        if (existing) {
+          throw new ActorAlreadyExistsError(id);
+        }
       }
       throw error;
     }
@@ -393,63 +463,55 @@ export class DrizzleAdapter<
   }
 
   async save(snapshot: Snapshot<TContext, TStates>): Promise<void> {
+    const newVersion = versionToWrite(snapshot.id, snapshot.version);
+    const expectedVersion = newVersion - 1;
+
     const tableAny = this.table as Record<string, unknown>;
     const idColumn = tableAny.id as Parameters<typeof eq>[0];
+    const versionColumn = tableAny.version as Parameters<typeof eq>[0];
 
     const updateData: Record<string, unknown> = {
       ...stripSystemFields(snapshot.context),
       state: snapshot.state,
       errorMessage: snapshot.errorMessage ?? "",
       updatedAt: snapshot.updatedAt,
+      version: newVersion,
     };
 
-    if (snapshot.version === undefined) {
-      // Legacy unconditional save: bump the stored version in SQL.
-      updateData.version = sql`${tableAny.version as never} + 1`;
-      await this.db
-        .update(this.table)
-        .set(updateData)
-        .where(eq(idColumn, snapshot.id));
-      return;
-    }
-
-    if (snapshot.version === 0) {
-      // Freshly-created snapshot saved directly without going through an
-      // actor transition: keep the previous unconditional behaviour.
-      updateData.version = 0;
-      await this.db
-        .update(this.table)
-        .set(updateData)
-        .where(eq(idColumn, snapshot.id));
-      return;
-    }
-
-    const expectedVersion = snapshot.version - 1;
-    updateData.version = snapshot.version;
-
-    const versionColumn = tableAny.version as Parameters<typeof eq>[0];
+    // coalesce: legacy rows may carry NULL in a nullable version column
+    // and load as version 0, so they must still match expectedVersion 0.
     const query = this.db
       .update(this.table)
       .set(updateData)
       .where(
         and(
           eq(idColumn, snapshot.id),
-          eq(versionColumn, expectedVersion),
+          sql`coalesce(${versionColumn}, 0) = ${expectedVersion}`,
         ) as never,
       ) as UpdateQuery;
 
     if (typeof query.returning === "function") {
       const rows = await query.returning({ id: tableAny.id });
-      if (Array.isArray(rows) && rows.length === 0) {
+      if (!Array.isArray(rows) || rows.length === 0) {
         throw new ActorConflictError(snapshot.id, expectedVersion);
       }
       return;
     }
 
-    // Drivers/mocks without RETURNING: the conditional WHERE still
-    // prevents overwriting a newer row in the database; we just cannot
-    // observe how many rows were affected from here.
-    await query;
+    if (typeof query.run === "function") {
+      const affected = reportedAffectedRows(await query.run());
+      if (affected === 0) {
+        throw new ActorConflictError(snapshot.id, expectedVersion);
+      }
+      if (affected === undefined) {
+        throw unverifiableUpdateError();
+      }
+      return;
+    }
+
+    // Refuse before executing the query: without a verified affected-row
+    // count a stale writer would silently succeed (and run its entry).
+    throw unverifiableUpdateError();
   }
 }
 

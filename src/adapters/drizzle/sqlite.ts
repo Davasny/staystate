@@ -18,10 +18,13 @@ import {
  *
  * The table must provide the system columns `id`, `state`, `errorMessage`,
  * `createdAt`, `updatedAt` and `version` (integer, default 0) alongside the
- * context columns; missing or mistyped system columns are rejected here.
- * Creation is a single atomic INSERT and versioned saves are
- * compare-and-swap UPDATEs, so concurrent writers get
- * `ActorAlreadyExistsError`/`ActorConflictError` instead of lost updates.
+ * context columns; missing or mistyped system columns are rejected here
+ * (also at compile time via `ValidateSystemColumns`). Creation is a single
+ * atomic INSERT — only a duplicate id becomes `ActorAlreadyExistsError`,
+ * unique context columns keep their original error — and saves are
+ * compare-and-swap UPDATEs whose affected row is verified via `RETURNING`
+ * (or a `run()` row count), so concurrent writers get
+ * `ActorConflictError` instead of lost updates.
  *
  * @param machineDefinition - The machine definition created by machine()
  * @param config - Drizzle configuration with db instance and table

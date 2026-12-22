@@ -1,7 +1,13 @@
 import { integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createDrizzleAdapter } from "@/adapters/drizzle/core.js";
 import { withDrizzlePg } from "@/adapters/drizzle/pg.js";
-import { ActorAlreadyExistsError, AdapterConfigError } from "@/errors.js";
+import {
+  ActorAlreadyExistsError,
+  ActorConflictError,
+  AdapterConfigError,
+  InvalidSnapshotError,
+} from "@/errors.js";
 import { machine } from "@/machine.js";
 
 // Define a test table
@@ -22,6 +28,8 @@ type TestContext = {
   name: string | null;
 };
 
+let entryCalls = 0;
+
 // Test machine
 const testMachine = machine<TestContext>().define({
   initial: "inactive",
@@ -29,6 +37,7 @@ const testMachine = machine<TestContext>().define({
     inactive: { on: { activate: { target: "activating" } } },
     activating: {
       entry: (ctx, event: { name: string }) => {
+        entryCalls += 1;
         const result: TestContext = {
           ...ctx,
           name: event.name,
@@ -83,7 +92,10 @@ function createMockDb() {
       set: vi.fn().mockImplementation((data: Record<string, unknown>) => ({
         where: vi.fn().mockImplementation(() => {
           updatedData = { set: data, id: "" };
-          return Promise.resolve();
+          // RETURNING reports the matched row, like a real pg driver.
+          return Object.assign(Promise.resolve(), {
+            returning: vi.fn(() => Promise.resolve([{ id: "sub_123" }])),
+          });
         }),
       })),
     }),
@@ -126,6 +138,7 @@ describe("withDrizzleSQLite()", () => {
   let mockDb: ReturnType<typeof createMockDb>;
 
   beforeEach(() => {
+    entryCalls = 0;
     mockDb = createMockDb();
   });
 
@@ -253,7 +266,11 @@ describe("withDrizzleSQLite()", () => {
           set: vi.fn().mockImplementation((data: Record<string, unknown>) => ({
             where: vi.fn().mockImplementation(() => {
               updateCalls.push({ set: data });
-              return Promise.resolve();
+              return Object.assign(Promise.resolve(), {
+                returning: vi.fn(() =>
+                  Promise.resolve([{ id: "sub_persist" }]),
+                ),
+              });
             }),
           })),
         }),
@@ -289,6 +306,205 @@ describe("withDrizzleSQLite()", () => {
         count: 1,
       });
     });
+
+    it("an update with no affected-row proof refuses before the entry runs", async () => {
+      const unverifiableMockDb = {
+        ...mockDb,
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockImplementation(() => ({
+            // No returning(), no run(): affected rows cannot be verified.
+            where: vi.fn().mockImplementation(() => Promise.resolve()),
+          })),
+        }),
+      };
+      const boundMachine = withDrizzlePg(testMachine, {
+        db: unverifiableMockDb,
+        table: subscriptionsTable,
+      });
+
+      const actor = await boundMachine.createActor("sub_1", {
+        count: 0,
+        name: null,
+      });
+      await expect(actor.send("activate", { name: "Ada" })).rejects.toThrow(
+        AdapterConfigError,
+      );
+      expect(entryCalls).toBe(0);
+    });
+
+    it("an empty RETURNING is a conflict before the entry runs", async () => {
+      const staleMockDb = {
+        ...mockDb,
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockImplementation(() => ({
+            where: vi.fn().mockImplementation(() =>
+              Object.assign(Promise.resolve(), {
+                returning: vi.fn(() => Promise.resolve([])),
+              }),
+            ),
+          })),
+        }),
+      };
+      const boundMachine = withDrizzlePg(testMachine, {
+        db: staleMockDb,
+        table: subscriptionsTable,
+      });
+
+      const actor = await boundMachine.createActor("sub_1", {
+        count: 0,
+        name: null,
+      });
+      await expect(actor.send("activate", { name: "Ada" })).rejects.toThrow(
+        ActorConflictError,
+      );
+      expect(entryCalls).toBe(0);
+    });
+
+    it("accepts a verified run() affected-row count, and conflicts on zero", async () => {
+      const runMockDb = (changes: number) => ({
+        ...mockDb,
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockImplementation(() => ({
+            where: vi.fn().mockImplementation(() =>
+              Object.assign(Promise.resolve(), {
+                run: vi.fn(() => Promise.resolve({ changes })),
+              }),
+            ),
+          })),
+        }),
+      });
+
+      const okMachine = withDrizzlePg(testMachine, {
+        db: runMockDb(1),
+        table: subscriptionsTable,
+      });
+      const actor = await okMachine.createActor("sub_ok", {
+        count: 0,
+        name: null,
+      });
+      const activated = await actor.send("activate", { name: "Ada" });
+      expect(activated.state).toBe("active");
+      expect(entryCalls).toBe(1);
+
+      entryCalls = 0;
+      const staleMachine = withDrizzlePg(testMachine, {
+        db: runMockDb(0),
+        table: subscriptionsTable,
+      });
+      const staleActor = await staleMachine.createActor("sub_stale", {
+        count: 0,
+        name: null,
+      });
+      await expect(
+        staleActor.send("activate", { name: "Grace" }),
+      ).rejects.toThrow(ActorConflictError);
+      expect(entryCalls).toBe(0);
+    });
+
+    it("a unique context column failure is not ActorAlreadyExistsError", async () => {
+      const uniqueNameMockDb = {
+        ...mockDb,
+        insert: vi.fn().mockReturnValue({
+          values: vi.fn(async () => {
+            throw Object.assign(
+              new Error(
+                'duplicate key value violates unique constraint "subscriptions_name_key"',
+              ),
+              { code: "23505" },
+            );
+          }),
+        }),
+      };
+      (mockDb as unknown as { _setQueryId: (id: string) => void })._setQueryId(
+        "sub_fresh",
+      );
+      const boundMachine = withDrizzlePg(testMachine, {
+        db: uniqueNameMockDb,
+        table: subscriptionsTable,
+      });
+
+      const error: unknown = await boundMachine
+        .createActor("sub_fresh", { count: 0, name: "Ada" })
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(ActorAlreadyExistsError);
+      expect((error as Error).message).toMatch(/name_key/);
+    });
+  });
+});
+
+describe("DrizzleAdapter.save() version guards", () => {
+  let mockDb: ReturnType<typeof createMockDb>;
+
+  beforeEach(() => {
+    mockDb = createMockDb();
+  });
+
+  function directAdapter() {
+    return createDrizzleAdapter<TestContext, string, typeof subscriptionsTable>(
+      { db: mockDb, table: subscriptionsTable },
+    );
+  }
+
+  const baseSnapshot = {
+    id: "sub_1",
+    state: "active" as const,
+    errorMessage: "",
+    context: { count: 1, name: "Ada" },
+    createdAt: new Date("2024-01-01"),
+    updatedAt: new Date("2024-01-02"),
+  };
+
+  it("version 0 cannot overwrite or reset the stored row", async () => {
+    const adapter = directAdapter();
+
+    await expect(adapter.save({ ...baseSnapshot, version: 0 })).rejects.toThrow(
+      ActorConflictError,
+    );
+    expect(mockDb.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects unsafe-integer versions before updating", async () => {
+    const adapter = directAdapter();
+
+    for (const version of [Number.MAX_SAFE_INTEGER + 1, 1.5, -1]) {
+      await expect(adapter.save({ ...baseSnapshot, version })).rejects.toThrow(
+        /safe integer/,
+      );
+    }
+    expect(mockDb.update).not.toHaveBeenCalled();
+  });
+
+  it("legacy save without a version writes version 1 against version 0", async () => {
+    const adapter = directAdapter();
+
+    await adapter.save(baseSnapshot);
+
+    expect(mockDb._getUpdated()?.set).toMatchObject({ version: 1 });
+  });
+
+  it("load rejects stored versions that are not safe integers", async () => {
+    mockDb._storage.set("sub_unsafe", {
+      id: "sub_unsafe",
+      state: "active",
+      errorMessage: "",
+      count: 0,
+      name: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      version: Number.MAX_SAFE_INTEGER + 1,
+    });
+    (mockDb as unknown as { _setQueryId: (id: string) => void })._setQueryId(
+      "sub_unsafe",
+    );
+    const boundMachine = withDrizzlePg(testMachine, {
+      db: mockDb,
+      table: subscriptionsTable,
+    });
+
+    await expect(boundMachine.getActor("sub_unsafe")).rejects.toThrow(
+      InvalidSnapshotError,
+    );
   });
 });
 
@@ -327,6 +543,23 @@ describe("Type validation", () => {
         table: incompleteTable,
       } as never),
     ).toThrow(/missing required system column/);
+  });
+
+  it("rejects a table missing the version column at compile time", () => {
+    const noVersionTable = pgTable("no_version", {
+      id: uuid().primaryKey(),
+      state: text().notNull(),
+      errorMessage: text().notNull(),
+      createdAt: timestamp().notNull(),
+      updatedAt: timestamp().notNull(),
+      count: integer().notNull(),
+      name: text(),
+    });
+
+    expect(() =>
+      // @ts-expect-error missing the required version system column
+      withDrizzlePg(testMachine, { db: createMockDb(), table: noVersionTable }),
+    ).toThrow(AdapterConfigError);
   });
 
   // Type-level test: mismatched context should produce error
