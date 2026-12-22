@@ -58,7 +58,7 @@ describe("Type Inference", () => {
     >();
   });
 
-  it("types actor.nextEvents as the machine event union", () => {
+  it("types actor.nextEvents as a readonly machine event union", () => {
     const m = machine<Record<string, never>>().define({
       initial: "idle",
       states: {
@@ -91,7 +91,9 @@ describe("Type Inference", () => {
 
     const actor = createActorFromSnapshot(snapshot, m, adapter);
 
-    expectTypeOf(actor.nextEvents).toEqualTypeOf<("start" | "stop")[]>();
+    expectTypeOf(actor.nextEvents).toEqualTypeOf<
+      readonly ("start" | "stop")[]
+    >();
   });
 
   it("infers context type from generic", () => {
@@ -503,6 +505,43 @@ describe("Type Inference", () => {
         c: {},
       },
     });
+
+    // A guard evaluated for a mixed-branch event must accept the whole
+    // event payload union, not only its own branch's entry payload: it
+    // also runs when the caller sends the other branch's payload.
+    // @ts-expect-error - guard payload { invoiceId } does not accept the whole union { invoiceId } | { customerId }
+    machine<Ctx>().define({
+      initial: "a",
+      states: {
+        a: {
+          on: {
+            begin: [
+              {
+                guard: (_ctx, payload: { invoiceId: string }) =>
+                  payload.invoiceId.length > 0,
+                target: "invoice_flow",
+              },
+              { target: "customer_flow" },
+            ],
+          },
+        },
+        invoice_flow: {
+          entry: (ctx, event: { invoiceId: string }) => ({
+            ...ctx,
+            n: event.invoiceId.length,
+          }),
+          onSuccess: { target: "done" },
+        },
+        customer_flow: {
+          entry: (ctx, event: { customerId: string }) => ({
+            ...ctx,
+            n: event.customerId.length,
+          }),
+          onSuccess: { target: "done" },
+        },
+        done: {},
+      },
+    });
   });
 
   it("payload-guarded transitions to plain states require the annotated payload", async () => {
@@ -587,6 +626,114 @@ describe("Type Inference", () => {
       enabled.can("activate");
       // @ts-expect-error - plain event takes no payload
       enabled.can("plain", { code: "go" });
+    }
+    void _negativeCases;
+  });
+
+  it("extracts the declared payload from guards with defaulted parameters", () => {
+    type Ctx = { enabled: boolean };
+
+    const m = machine<Ctx>().define({
+      initial: "idle",
+      states: {
+        idle: {
+          on: {
+            activate: [
+              {
+                guard: (_ctx, payload: { code: string } = { code: "go" }) =>
+                  payload.code === "go",
+                target: "active",
+              },
+              { target: "blocked" },
+            ],
+          },
+        },
+        active: {},
+        blocked: {},
+      },
+    });
+
+    // The second parameter's declared type is the guard-only payload,
+    // even though it has a runtime default.
+    expectTypeOf<
+      PayloadForEvent<typeof m.config.states, "activate">
+    >().toEqualTypeOf<{ code: string }>();
+  });
+
+  it("a wider guard annotation does not widen the entry payload", async () => {
+    type Ctx = { label: string; amount: number };
+
+    const m = machine<Ctx>().define({
+      initial: "idle",
+      states: {
+        idle: {
+          on: {
+            charge: [
+              {
+                // Guard accepts a supertype of the entry payload...
+                guard: (_ctx, payload: { name: string }) =>
+                  payload.name.length > 0,
+                target: "charging",
+              },
+              { target: "blocked" },
+            ],
+          },
+        },
+        charging: {
+          entry: (_ctx, event: { name: string; amount: number }) => ({
+            label: event.name,
+            amount: event.amount,
+          }),
+          onSuccess: { target: "done" },
+        },
+        blocked: {},
+        done: {},
+      },
+    });
+
+    // ...but send still requires the full entry payload, not the guard's.
+    expectTypeOf<
+      PayloadForEvent<typeof m.config.states, "charge">
+    >().toEqualTypeOf<{ name: string; amount: number }>();
+
+    const adapter: Adapter<Ctx, "idle" | "charging" | "blocked" | "done"> = {
+      load: async () => null,
+      create: async (_id, state, context) => ({
+        id: "x",
+        state,
+        errorMessage: "",
+        context,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+      save: async () => undefined,
+    };
+    const actor = createActorFromSnapshot(
+      {
+        id: "x",
+        state: "idle",
+        errorMessage: "",
+        context: { label: "", amount: 0 },
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      m,
+      adapter,
+    );
+
+    expect(actor.can("charge", { name: "x", amount: 5 })).toBe(true);
+    const charged = await actor.send("charge", { name: "x", amount: 5 });
+    expect(charged.state).toBe("done");
+    expect(charged.context).toEqual({ label: "x", amount: 5 });
+
+    // Negative cases: checked by tsc, never invoked.
+    async function _negativeCases(): Promise<void> {
+      // @ts-expect-error - amount is required by the entry payload
+      await actor.send("charge", { name: "x" });
+      // @ts-expect-error - amount must be a number
+      await actor.send("charge", { name: "x", amount: "5" });
+      // @ts-expect-error - can() matches send(): amount is required
+      actor.can("charge", { name: "x" });
     }
     void _negativeCases;
   });
