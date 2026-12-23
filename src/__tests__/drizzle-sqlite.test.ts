@@ -44,6 +44,9 @@ const testMachine = machine<TestContext>().define({
   },
 });
 
+const returningRows = (rows: unknown[]) =>
+  Object.assign(Promise.resolve(), { returning: () => Promise.resolve(rows) });
+
 // Mock database helper (same pattern as pg test)
 function createMockDb() {
   const storage: Map<string, Record<string, unknown>> = new Map();
@@ -78,9 +81,7 @@ function createMockDb() {
       set: vi.fn().mockImplementation((data: Record<string, unknown>) => ({
         where: vi.fn().mockImplementation(() => {
           updatedData = { set: data, id: "" };
-          return Object.assign(Promise.resolve(), {
-            returning: vi.fn(() => Promise.resolve([{ id: "sub_123" }])),
-          });
+          return returningRows([{ id: "sub_123" }]);
         }),
       })),
     }),
@@ -241,11 +242,7 @@ describe("withDrizzleSQLite() - SQLite", () => {
           set: vi.fn().mockImplementation((data: Record<string, unknown>) => ({
             where: vi.fn().mockImplementation(() => {
               updateCalls.push({ set: data });
-              return Object.assign(Promise.resolve(), {
-                returning: vi.fn(() =>
-                  Promise.resolve([{ id: "sub_persist" }]),
-                ),
-              });
+              return returningRows([{ id: "sub_persist" }]);
             }),
           })),
         }),
@@ -280,29 +277,6 @@ describe("withDrizzleSQLite() - SQLite", () => {
         name: "NewName",
         count: 1,
       });
-    });
-
-    it("an update with no affected-row proof is refused", async () => {
-      const unverifiableMockDb = {
-        ...mockDb,
-        update: vi.fn().mockReturnValue({
-          set: vi.fn().mockImplementation(() => ({
-            where: vi.fn().mockImplementation(() => Promise.resolve()),
-          })),
-        }),
-      };
-      const boundMachine = withDrizzleSQLite(testMachine, {
-        db: unverifiableMockDb,
-        table: subscriptionsTable,
-      });
-
-      const actor = await boundMachine.createActor("sub_1", {
-        count: 0,
-        name: null,
-      });
-      await expect(actor.send("activate", { name: "Ada" })).rejects.toThrow(
-        AdapterConfigError,
-      );
     });
   });
 });

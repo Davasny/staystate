@@ -7,15 +7,7 @@ import type {
   MachineDefinition,
 } from "@/types.js";
 
-/**
- * Shared bound-machine logic for the built-in adapters.
- *
- * `createActor` relies on the adapter's atomic create-if-absent: a
- * duplicate id surfaces as `ActorAlreadyExistsError`, with no
- * check-then-insert race. `getActor` rejects snapshots whose state is not
- * part of the machine definition (built-in adapters also validate on load;
- * this is the second line of defence for custom adapters).
- */
+/** Shared bound-machine logic for the built-in adapters. */
 export class BoundMachineImpl<
   TContext,
   TStates extends string,
@@ -60,9 +52,7 @@ export class BoundMachineImpl<
       this.adapter,
     );
 
-    // `createActorFromSnapshot` always returns the built-in actor, so the
-    // typed helper runs the initial state's payload-free entry (if any).
-    // `getActor` below deliberately does not: hydration never replays entry.
+    // Only creation runs initial entry; hydration never replays it.
     return runInitialEntry(actor);
   }
 
