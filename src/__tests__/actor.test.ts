@@ -1117,54 +1117,49 @@ describe("Actor", () => {
       expect(original).toEqual({ count: 1, nested: { flag: false } });
     });
 
-    it("clones cyclic and __proto__ payloads without pollution", async () => {
-      type Ctx = {
+    it("clones cyclic, __proto__, array/Map/Set payloads in isolation", async () => {
+      type Ctx = { label: string };
+      type Payload = {
         label: string;
-        cyclic: boolean;
-        hasOwnProto: boolean;
-        protoClean: boolean;
-      };
-      type Payload = { label: string; self?: Payload } & Record<
-        string,
-        unknown
-      >;
-      const payload = {
-        ...(JSON.parse('{"__proto__":{"polluted":true},"label":"x"}') as Record<
-          string,
-          unknown
-        >),
-      } as Payload;
+        list: string[];
+        lookup: Map<string, number>;
+        tags: Set<string>;
+        self?: Payload;
+      } & Record<string, unknown>;
+      const payload = JSON.parse(
+        '{"__proto__":{"polluted":1},"label":"x","list":["a"]}',
+      ) as Payload;
+      payload.lookup = new Map([["k", 1]]);
+      payload.tags = new Set(["a"]);
       payload.self = payload;
+      let seen: Payload | undefined;
       const m = machine<Ctx>().define({
         initial: "idle",
         states: {
           idle: { on: { go: { target: "working" } } },
           working: {
-            entry: (_ctx, event: Payload) => ({
-              label: event.label,
-              cyclic: event.self === event,
-              hasOwnProto: Object.hasOwn(event, "__proto__"),
-              protoClean: Object.getPrototypeOf(event) === Object.prototype,
-            }),
+            entry: (_ctx, event: Payload) => {
+              seen = event;
+              event.list.push("b");
+              event.lookup.set("k", 2);
+              event.tags.add("b");
+              return { label: event.label };
+            },
             onSuccess: { target: "done" },
           },
           done: {},
         },
       });
-
-      const result = await fromSnapshot(m, "idle", {
-        label: "",
-        cyclic: false,
-        hasOwnProto: false,
-        protoClean: false,
-      }).send("go", payload);
-
-      expect(result.context).toEqual({
-        label: "x",
-        cyclic: true,
-        hasOwnProto: true,
-        protoClean: true,
-      });
+      await fromSnapshot(m, "idle", { label: "" }).send("go", payload);
+      expect(seen?.label).toBe("x");
+      expect(seen?.self).toBe(seen);
+      expect(Object.hasOwn(seen ?? {}, "__proto__")).toBe(true);
+      expect(seen?.list).toEqual(["a", "b"]);
+      expect(seen?.lookup.get("k")).toBe(2);
+      expect(seen?.tags.has("b")).toBe(true);
+      expect(payload.list).toEqual(["a"]);
+      expect(payload.lookup.get("k")).toBe(1);
+      expect(payload.tags.has("b")).toBe(false);
       expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     });
   });
