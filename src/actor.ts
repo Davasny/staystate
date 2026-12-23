@@ -18,24 +18,14 @@ type RuntimeStateConfig<TContext> = {
   onError?: ErrorTransitionDefinition<TContext, string>;
 };
 
-/**
- * Maximum number of entry executions chained inside a single `send` (or a
- * single initial-entry run at creation). Chained entries are how
- * `onSuccess`/`onError` targets continue executing. A repeated entry state
- * is rejected earlier (see `executeChain`); this cap remains as the backstop
- * for very long chains through distinct states.
- */
+// Backstop for long chains through distinct states; repeats are rejected
+// earlier in `executeChain`.
 const MAX_ENTRY_CHAIN_STEPS = 100;
 
 /**
- * Deep-clone plain data (plain objects, arrays, Dates, Maps, Sets) so that
- * guards, entries, observers, and callers holding an actor cannot mutate
- * each other's context. Non-plain values (class instances, functions) are
- * passed by reference — persisted contexts are plain data by construction.
- *
- * Cycles and shared references are preserved within one clone (via `seen`)
- * instead of recursing forever, and keys such as `__proto__` are defined as
- * own data properties so cloning cannot corrupt the clone's prototype.
+ * Deep-clone plain data so guards/entries/observers/callers cannot mutate
+ * each other's context; non-plain values pass by reference. Preserves
+ * cycles/shared refs and defines `__proto__` as an own property.
  */
 function cloneValue<T>(
   value: T,
@@ -97,11 +87,7 @@ function cloneValue<T>(
   return value;
 }
 
-/**
- * Own-property lookup for configured states/events. Inherited members
- * (`toString`, `constructor`, …) are not configured entries, so an event
- * that is merely inherited is unhandled rather than a transition.
- */
+// Own-property lookup only: inherited members are not configured entries.
 function getOwn<T>(record: object | undefined, key: string): T | undefined {
   if (!record || !Object.hasOwn(record, key)) {
     return undefined;
@@ -130,11 +116,8 @@ function callGuard(guard: unknown, context: unknown, value: unknown): boolean {
 }
 
 /**
- * Resolve the first matching branch. Guards receive clones, so a guard that
- * mutates its arguments cannot corrupt the working context.
- *
- * Guard exceptions propagate to the caller unchanged: a throwing guard is
- * never treated as an entry failure.
+ * First matching branch. Guards receive clones; guard exceptions propagate
+ * unchanged (never treated as entry failures).
  */
 function resolveTransition<TContext, TPayload = undefined, TError = never>(
   transition:
@@ -158,35 +141,21 @@ function resolveTransition<TContext, TPayload = undefined, TError = never>(
 }
 
 /**
- * A guard declaring a second parameter needs a concrete payload, so it must
- * never be called without one here. `Function.length` counts only the
- * parameters before the first default or rest parameter, which makes it a
- * heuristic, not a proof: see `getNextEvents`.
+ * A guard declaring a 2nd parameter needs a concrete payload, so it is never
+ * called without one. `Function.length` is a heuristic (see `getNextEvents`).
  */
 function isPayloadDependentGuard(guard: unknown): boolean {
   return typeof guard === "function" && guard.length > 1;
 }
 
 /**
- * `nextEvents` — events available from the current state/context, as
- * candidates. An event is listed when a branch is unguarded, a context-only
- * guard (`guard.length <= 1`) matches the current context, is a payload
- * guard (`guard.length > 1`, kept without ever calling it — `can()` with a
- * payload decides), or a context-only guard throws (kept as a candidate
- * instead of throwing from this listing; `can()` still propagates). An
- * event whose branches are all context-only guards returning false is
- * omitted. Empty event names are omitted. Evaluation is lazy (see the
- * `nextEvents` getter), each guard gets a cloned context, and the result
- * is frozen.
- *
+ * Candidate events for the current state/context: unguarded branches,
+ * matching context-only guards, payload guards (never called here), and
+ * throwing context-only guards (kept; `can()` still propagates). All-false
+ * context-only branches and empty names are omitted; result is frozen.
  * Tradeoff: `Function.length` stops at the first default/rest parameter,
- * so `(ctx, payload = {...}) => ...` and `(ctx, ...rest) => ...` report
- * length 1 and are evaluated as context-only with `undefined` (a default
- * applies). If that default does not match, such an event is omitted even
- * though `can(event, payload)` could pass; distinguishing them from a
- * truly context-only `(ctx) => ...` guard would require parsing function
- * source. Declaring the payload parameter without a default gives
- * candidate treatment.
+ * so `(ctx, payload = ...)` / `(ctx, ...rest)` are evaluated context-only
+ * with `undefined` and may be omitted though `can(event, payload)` passes.
  */
 function getNextEvents<TContext, TEvents extends string>(
   states: Record<string, RuntimeStateConfig<TContext>>,
@@ -254,14 +223,10 @@ export function createActorFromSnapshot<
 }
 
 /**
- * Runs the initial state's entry (if any) for a freshly created actor.
- * Built-in bound machines call this from `createActor`; it is exported for
- * custom adapters that want the same behaviour. Initial entries run
- * without a payload, then chain through `onSuccess`/`onError` like any
- * other entry. If the entry fails without a matching `onError`, this
- * rejects and the persisted snapshot remains in the initial entry state —
- * recover with an explicit event defined on that state, never by replaying
- * creation automatically.
+ * Runs the initial entry (then chains) for a fresh actor; exported for
+ * custom adapters (built-in bound machines call it from `createActor`).
+ * On unhandled entry failure it rejects, leaving the snapshot in the
+ * initial state for manual recovery via that state's events.
  */
 export async function runInitialEntry<
   TContext,
@@ -331,9 +296,7 @@ class ActorImpl<
 
     this.id = snapshot.id;
     this.state = snapshot.state;
-    // No `nextEvents` work here: guards are evaluated lazily on first
-    // access, so hydration/construction never calls a guard (and never
-    // throws because of one).
+    // `nextEvents` is lazy: construction must not call guards.
   }
 
   private get states(): Record<string, RuntimeStateConfig<TContext>> {
@@ -390,10 +353,8 @@ class ActorImpl<
       this.state,
     )?.on;
 
-    // Check if event is handled in current state (own keys only, so an
-    // inherited event name such as "toString" is unhandled). Guard
-    // exceptions propagate: they are not entry failures and nothing is
-    // persisted yet.
+    // Own keys only ("toString" is unhandled unless configured). Guard
+    // exceptions propagate before anything is persisted.
     const transition = getOwn<
       EventTransitionDefinition<TContext, string, unknown>
     >(on, event as string);
@@ -403,8 +364,7 @@ class ActorImpl<
       payload,
     );
     if (!targetTransition) {
-      // Unhandled event = no-op, return same actor. Use `can()` to check
-      // beforehand when a silent no-op would hide a bug.
+      // Unhandled event = no-op; use `can()` to check beforehand.
       return this;
     }
 
@@ -422,28 +382,13 @@ class ActorImpl<
   }
 
   /**
-   * Execute an entry chain starting at `target`.
-   *
-   * The first entry receives `payload`; every chained entry (reached via
-   * `onSuccess`/`onError`) receives `undefined` — the type system rejects
-   * chained targets whose entry requires a payload. Before each entry runs,
-   * the entering state is persisted with the next snapshot version
-   * (write-ahead): built-in adapters compare-and-swap on that version, so a
-   * stale actor fails with `ActorConflictError` before any entry side
-   * effect runs, and an interrupted entry leaves the entering state
-   * persisted for explicit recovery via events defined on that state.
-   *
-   * Entry failures are handled by `onError` (firing `onActorError` once);
-   * exceptions from `onSuccess` guards are separate and propagate without
-   * triggering `onError`/`onActorError`. If no `onSuccess` branch matches,
-   * the actor rests in the entry state (its entry has run exactly once).
-   *
-   * Automatic chaining (`onSuccess`/`onError`) may enter each entry state
-   * at most once per chain: the first repeat is rejected before its
-   * write-ahead save or entry runs again, so a looping configuration
-   * cannot repeat side effects (e.g. a payment) up to the step cap. An
-   * explicit event in a later `send` starts a fresh chain, so explicit
-   * self-transitions still re-run the entry once per `send`.
+   * Runs an entry chain. The first entry gets `payload`; chained entries
+   * get `undefined`. Each entering state is saved (next version) before
+   * its entry runs: CAS adapters reject stale actors there, and an
+   * interrupted entry leaves the entering state persisted for manual
+   * recovery. Entry failures go through `onError`/`onActorError`;
+   * `onSuccess`/`onError` guard exceptions propagate instead. An entry
+   * state may repeat only via a later explicit `send`, never within a chain.
    */
   private async executeChain(
     target: string,
@@ -472,8 +417,7 @@ class ActorImpl<
         break;
       }
 
-      // Reject the first repeated automatic entry before repeating its
-      // write-ahead save or entry side effects.
+      // Reject a repeated automatic entry before re-running save/entry.
       if (visitedEntryStates.has(currentTarget)) {
         throw new MachineDefinitionError(
           `Entry chain repeated state "${currentTarget}" without an external event; refusing to repeat its save and entry`,
@@ -488,9 +432,7 @@ class ActorImpl<
         );
       }
 
-      // Persist the entering state before running the entry. This is the
-      // optimistic-concurrency gate: with a version-aware adapter, a stale
-      // actor conflicts here, before the entry's side effects can run twice.
+      // Write-ahead save before entry: CAS gate against stale actors.
       version += 1;
       await this.adapter.save({
         id: this.id,
@@ -511,8 +453,7 @@ class ActorImpl<
         );
       } catch (error) {
         try {
-          // Awaited so async rejections are isolated too: observability
-          // hooks must not break state transitions.
+          // Awaited: async observer rejections are isolated too.
           await this.machineDefinition.config.onActorError?.({
             id: this.id,
             state: currentTarget as TStates,
@@ -542,14 +483,11 @@ class ActorImpl<
         continue;
       }
 
-      // Entry succeeded. An entry returning `undefined` (void entries)
-      // keeps the context it was given, including any mutations it made to
-      // its isolated copy; a returned context is cloned before use.
+      // Void entries keep mutations to their isolated copy.
       context = cloneValue(result === undefined ? entryContext : result);
       errorMessage = "";
 
-      // onSuccess guard exceptions propagate from here — they are outside
-      // the entry try/catch above, so they never trigger onError.
+      // Outside the entry try/catch: guard throws never trigger onError.
       const successTransition = targetConfig.onSuccess
         ? resolveTransition(targetConfig.onSuccess, context, undefined)
         : undefined;
