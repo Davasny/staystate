@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-// Smoke-check the built package: every export declared in package.json must
-// have a built .js and .d.ts, be included in the packed tarball, and import
-// successfully through the package name (self-referencing the `exports` map).
-// Run `pnpm build` first.
+// Smoke-check built exports exist, are packed, and import by package name. Run `pnpm build` first.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -12,7 +9,6 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 
-// Named exports each declared subpath must provide (extend when adding one).
 const expectedExports = {
   ".": ["machine"],
   "./drizzle": ["withDrizzlePg", "withDrizzleSQLite"],
@@ -24,7 +20,6 @@ const expectedExports = {
 const failures = [];
 const fail = (message) => failures.push(message);
 
-// Files the packed tarball will contain, so a missing `files` entry is caught.
 let packedFiles = null;
 try {
   const out = execFileSync("npm", ["pack", "--dry-run", "--json"], {
