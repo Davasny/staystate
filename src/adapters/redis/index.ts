@@ -12,12 +12,8 @@ import { BoundMachineImpl } from "../bound-machine.js";
 // ============================================================
 
 /**
- * Minimal MULTI/EXEC transaction returned by `multi()` on an isolated
- * connection. `set` returns the transaction itself for chaining; `exec`
- * resolves with the queued replies — for our single SET that must be
- * exactly `["OK"]` — or signals an aborted transaction (see
- * `RedisIsolatedClientLike`). Any other resolved reply is unverifiable
- * and is rejected rather than treated as a successful commit.
+ * Transaction from `multi()` on an isolated connection. `exec()` must
+ * resolve `["OK"]` for our single SET, or signal an aborted transaction.
  */
 export interface RedisMultiLike {
   set(key: string, value: string): RedisMultiLike;
@@ -25,31 +21,14 @@ export interface RedisMultiLike {
 }
 
 /**
- * A connection dedicated to a single save transaction.
- *
- * `WATCH` state lives on the connection, so a watched key can never be
- * used on a connection shared with other code: concurrent commands would
- * corrupt the transaction. Every save therefore runs on an isolated
- * connection obtained from `RedisClientLike.duplicate()`, used once and
- * then closed.
- *
- * When a watched key changes before `EXEC`, the transaction aborts:
- * clients either resolve `exec()` with `null` (RESP2 null array) or
- * reject with a watch error (the official `redis` client throws
- * `WatchError`). Both mean "someone else saved first" and are reported
- * as `ActorConflictError` — the save is never silently replayed.
- *
- * `connect` should be called before use (when present) and one of
- * `close` / `quit` / `destroy` / `disconnect` should exist so the
- * adapter can release the connection after the save, including after
- * failures. The official `redis` client provides all of them.
- *
- * A fresh duplicate does not inherit the shared client's `"error"`
- * listener, and an EventEmitter `"error"` event with no listener
- * crashes the process. When the connection supports `on`, the adapter
- * therefore attaches its own `"error"` listener before connecting:
- * errors during WATCH or a reconnect are recorded and abort the save
- * before anything can commit unguarded, instead of being lost.
+ * Connection dedicated to one save: WATCH state lives on the connection,
+ * so saves duplicate the shared client, use it once, then close it.
+ * Aborted EXEC (null reply or watch error) means a concurrent save won
+ * and must surface as `ActorConflictError`, never a silent retry.
+ * Needs `connect()` before use and a close/quit/destroy/disconnect to
+ * release. If `on` exists, attach an `"error"` listener before
+ * connecting (fresh duplicates don't inherit one; unhandled `"error"`
+ * crashes the process) so mid-transaction errors abort the save.
  */
 export interface RedisIsolatedClientLike {
   get(key: string): Promise<string | null>;
@@ -65,23 +44,10 @@ export interface RedisIsolatedClientLike {
 }
 
 /**
- * Minimal Redis client interface for testability and flexibility.
- * Compatible with the official `redis` package v4+ client returned by
- * `createClient().connect()` — pass that client straight to
- * `withRedis(machine, { client })`.
- *
- * Writes are atomic and require two capabilities:
- *
- * - `set(key, value, { NX: true })` for create-if-absent: creation is a
- *   single `SET … NX` command, so exactly one concurrent creator wins.
- * - `duplicate()` for saves: each save duplicates the shared client,
- *   connects the duplicate, and runs WATCH → GET → version check →
- *   MULTI/EXEC compare-and-swap on that isolated connection only, then
- *   closes it. The shared connection itself never watches.
- *
- * There is deliberately no non-atomic fallback — no GET/SET
- * check-then-set. A get/set-only client loads snapshots fine but rejects
- * writes with `AdapterConfigError` before anything is written.
+ * Minimal client for `withRedis`: `set(key, value, { NX: true })` for
+ * atomic creates and `duplicate()` for isolated WATCH/MULTI saves.
+ * No non-atomic fallback — get/set-only clients reject writes with
+ * `AdapterConfigError`.
  */
 export interface RedisClientLike {
   get(key: string): Promise<string | null>;
@@ -102,11 +68,7 @@ export interface RedisClientLike {
  */
 export interface RedisAdapterConfig {
   client: RedisClientLike;
-  /**
-   * State names of the bound machine, used to validate loaded snapshots.
-   * `withRedis` supplies these automatically; direct `RedisAdapter`
-   * construction should pass them too.
-   */
+  /** Bound machine's state names, used to validate loaded snapshots. */
   validStates?: readonly string[];
 }
 
@@ -115,9 +77,8 @@ export interface RedisAdapterConfig {
 // ============================================================
 
 /**
- * Snapshot as stored in Redis (Dates serialized as ISO strings).
- * `version` and `errorMessage` may be absent in snapshots written by
- * older versions; they load with defaults (`0` and `""`).
+ * Snapshot as stored in Redis (Dates as ISO strings); absent
+ * `errorMessage`/`version` load with defaults.
  */
 interface SerializedSnapshot<TContext, TStates extends string> {
   id: string;
@@ -177,12 +138,8 @@ function parseSnapshotObject(
 }
 
 /**
- * The version a `save` writes: the snapshot's version is the *new* stored
- * version, so it must be at least 1 (version 0 is the freshly-created
- * state and has no predecessor to compare-and-swap against — saving it
- * would reset/overwrite without a version bump). A legacy snapshot with
- * no version at all is treated as the successor of version 0, which
- * upgrades a pre-version stored snapshot exactly once.
+ * Version a `save` writes: must be ≥1 (0 is freshly created, with no
+ * predecessor to CAS against); a missing version means successor of 0.
  */
 function versionToWrite(id: string, version: number | undefined): number {
   if (version === undefined) {
@@ -238,12 +195,7 @@ function assertIsolatedClient(client: RedisIsolatedClientLike): void {
   }
 }
 
-/**
- * Release an isolated connection after a save, whatever its outcome.
- * Best-effort: close gracefully when possible, otherwise quit, destroy,
- * or disconnect — and never mask the save's own result or error with a
- * cleanup failure.
- */
+/** Release an isolated connection; cleanup never masks the save outcome. */
 async function closeIsolatedClient(client: unknown): Promise<void> {
   if (!client || (typeof client !== "object" && typeof client !== "function")) {
     return;
@@ -263,8 +215,7 @@ async function closeIsolatedClient(client: unknown): Promise<void> {
       await attempt.call(candidate);
       return;
     } catch {
-      // Fall through to the next, more forceful, way of releasing
-      // the connection.
+      // Fall through to the next way of releasing the connection.
     }
   }
 }
@@ -280,13 +231,8 @@ async function unwatchQuietly(client: RedisIsolatedClientLike): Promise<void> {
 }
 
 /**
- * Whether an `exec()` rejection means the watched key changed and the
- * transaction aborted, as opposed to a genuine operational failure
- * (which must propagate unchanged). The official `redis` client throws
- * `WatchError` ("One (or more) of the watched keys has been changed",
- * also raised when the connection was re-established after WATCH);
- * other clients surface the same abort differently, so match the name
- * and the known messages.
+ * Whether an `exec()` rejection means the watched key changed (vs. a
+ * genuine failure, which propagates): match `WatchError` name/messages.
  */
 function isWatchAbortedError(error: unknown): boolean {
   if (!(error instanceof Error)) {
@@ -301,9 +247,8 @@ function isWatchAbortedError(error: unknown): boolean {
 }
 
 /**
- * Best-effort re-read of the stored version after an aborted EXEC, purely
- * to report the conflicting (`actual`) version. Never throws: an aborted
- * transaction is a conflict regardless of what can still be read.
+ * Best-effort re-read of the stored version after an aborted EXEC to
+ * report the conflict; never throws.
  */
 async function readActualVersion(
   client: RedisIsolatedClientLike,
@@ -328,12 +273,7 @@ function toIsoString(field: string, value: Date): string {
   return date.toISOString();
 }
 
-/**
- * Contexts are persisted as JSON, so they must round-trip through JSON
- * unchanged: no functions, `undefined`, symbols, bigints, non-finite
- * numbers, Dates or class instances, and no cycles. Failing loudly here
- * beats silently dropping or corrupting fields at save time.
- */
+/** Contexts persist as JSON: reject values that wouldn't round-trip. */
 function assertJsonSafe(value: unknown, path: string, seen: Set<object>): void {
   if (
     value === null ||
@@ -405,25 +345,10 @@ function serializeSnapshot<TContext, TStates extends string>(
 // ============================================================
 
 /**
- * Redis adapter that implements the Adapter interface.
- * Stores snapshots as JSON strings in Redis.
- *
- * Concurrency: creation is a single atomic `SET … NX` on the shared
- * client (duplicate ids raise `ActorAlreadyExistsError`). Saving is a
- * compare-and-swap on the stored version done with optimistic locking:
- * the adapter duplicates the shared client, connects that isolated
- * connection, then runs WATCH → GET → version check → MULTI/EXEC, and
- * always closes the isolated connection afterwards (including after
- * failures). The shared connection never carries WATCH state. A stale
- * writer — version mismatch at GET time, or an aborted EXEC because the
- * key changed between WATCH and EXEC — gets `ActorConflictError`; the
- * aborted transaction is never retried or replayed automatically.
- *
- * Operational errors from the client propagate unchanged — there is no
- * non-atomic fallback. `save` expects the successor version (at least
- * 1; see `versionToWrite`), so stale writers never overwrite newer
- * state. Each save opens one short-lived duplicate connection; that is
- * the cost of keeping WATCH state off the shared client.
+ * Redis adapter storing snapshots as JSON. Create is atomic `SET … NX`;
+ * save is a WATCH → GET → MULTI/EXEC compare-and-swap on a short-lived
+ * duplicate (the shared connection never watches, and aborted EXECs are
+ * never retried), so stale writers get `ActorConflictError`.
  */
 export class RedisAdapter<TContext, TStates extends string> {
   private readonly client: RedisClientLike;
@@ -519,9 +444,7 @@ export class RedisAdapter<TContext, TStates extends string> {
 
     await this.withIsolatedClient(async (client, assertNoClientError) => {
       await client.watch(id);
-      // An error event during WATCH (e.g. the connection dropped and
-      // reconnected, losing the watch) must not let the save proceed on
-      // an unguarded connection.
+      // Abort if the connection errored during WATCH (guard may be lost).
       assertNoClientError();
 
       let actualVersion: number;
@@ -538,9 +461,7 @@ export class RedisAdapter<TContext, TStates extends string> {
           throw new ActorConflictError(id, expectedVersion, actualVersion);
         }
       } catch (error) {
-        // Abandon the watch cleanly; closing the connection in the
-        // `finally` of withIsolatedClient would clear it too, but an
-        // explicit UNWATCH keeps the transaction state tidy.
+        // Abandon the watch before rethrowing.
         await unwatchQuietly(client);
         throw error;
       }
@@ -563,9 +484,7 @@ export class RedisAdapter<TContext, TStates extends string> {
       const execTarget =
         queued && typeof queued.exec === "function" ? queued : transaction;
 
-      // Last guard before EXEC: no error event may have occurred since
-      // the version check. The SET is only queued locally at this
-      // point, so aborting here cannot commit anything.
+      // Last guard before EXEC; SET is only queued, so aborting commits nothing.
       assertNoClientError();
 
       let result: unknown;
@@ -589,12 +508,7 @@ export class RedisAdapter<TContext, TStates extends string> {
           await readActualVersion(client, id),
         );
       }
-      // Only one verifiable success shape exists: EXEC resolving with
-      // exactly one reply, the official client's `OK` for our SET.
-      // Anything else (non-array, wrong length, per-command error
-      // entries handled below, other values) cannot prove the guarded
-      // write committed, so it is rejected instead of being treated as
-      // success.
+      // Only `["OK"]` proves the guarded write committed; reject else.
       if (!Array.isArray(result) || result.length !== 1) {
         throw new Error(
           `Unexpected Redis reply while saving actor "${id}": ` +
@@ -611,32 +525,17 @@ export class RedisAdapter<TContext, TStates extends string> {
             `expected ["OK"], received ${formatRedisReply(result)}`,
         );
       }
-      // An error event during EXEC itself also voids verification: the
-      // reply arrived, but the connection may have been re-established
-      // mid-transaction, so the guard cannot be proven intact.
+      // An error event during EXEC also voids verification.
       assertNoClientError();
     });
   }
 
   /**
-   * Run `run` on a fresh isolated connection duplicated from the shared
-   * client, connecting it first and always closing it afterwards —
-   * including when connecting, watching, or executing fails, and when
-   * the duplicated client turns out not to support transactions.
-   * Cleanup failures never mask the outcome of `run`.
-   *
-   * Safety guards applied here:
-   *
-   * - A `duplicate()` that returns the shared client itself is refused
-   *   before the connection is used or closed — watching or closing it
-   *   would corrupt or tear down the shared connection.
-   * - When the duplicate supports `on`, an `"error"` listener is
-   *   attached before `connect()` (a fresh duplicate does not inherit
-   *   the shared client's listener, and an unhandled `"error"` event
-   *   crashes the process). Later errors are recorded; `run` asserts
-   *   none occurred before committing. Errors seen before the watch
-   *   starts (transient connect/reconnect noise) are cleared once
-   *   `connect()` succeeds, since no transaction state exists yet.
+   * Run on a fresh duplicate connection, always closing it afterwards
+   * (cleanup never masks `run`'s outcome). Refuses a duplicate that is
+   * the shared client itself. Attaches an `"error"` listener before
+   * `connect()` when possible; errors clear once connected (no watch
+   * exists yet), and `run` must assert none occurred before committing.
    */
   private async withIsolatedClient<T>(
     run: (
@@ -674,17 +573,14 @@ export class RedisAdapter<TContext, TStates extends string> {
         });
       }
     } catch {
-      // Attaching the listener is best-effort protection for clients
-      // whose `on` behaves unexpectedly; command failures still
-      // propagate through the awaited calls below.
+      // Listener attach is best-effort; command failures still propagate.
     }
 
     try {
       assertIsolatedClient(isolated);
       if (typeof isolated.connect === "function") {
         await isolated.connect();
-        // Connected successfully and no watch exists yet: pre-watch
-        // transient errors cannot endanger the transaction guard.
+        // Connected; no watch yet, so pre-watch errors are cleared.
         hasClientError = false;
         clientError = undefined;
       }
@@ -703,13 +599,10 @@ export class RedisAdapter<TContext, TStates extends string> {
  * Binds a machine definition to a Redis client, creating a BoundMachine
  * that can create, load, and persist actors.
  *
- * Creation is an atomic `SET … NX` and saves are optimistic-locking
- * compare-and-swaps (WATCH/MULTI/EXEC on a short-lived duplicate of the
- * client, so the shared connection never watches). Concurrent writers
- * get `ActorConflictError` instead of silently overwriting each other.
- * The client must support `set(..., { NX: true })` and `duplicate()`
- * (the official `redis` client does); a get/set-only client loads
- * snapshots but rejects writes with `AdapterConfigError`.
+ * Creates are atomic `SET … NX`; saves are compare-and-swap on an
+ * isolated duplicate connection, so concurrent writers get
+ * `ActorConflictError`. Requires `set(..., { NX: true })` and
+ * `duplicate()`; otherwise writes reject with `AdapterConfigError`.
  *
  * @param machineDefinition - The machine definition created by machine()
  * @param config - Redis configuration with client instance

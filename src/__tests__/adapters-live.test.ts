@@ -11,18 +11,11 @@ import { machine } from "@/machine.js";
 import type { BoundMachine } from "@/types.js";
 
 /**
- * Opt-in live integration tests against real Redis and PostgreSQL servers.
- *
- * Both suites are skipped unless their dedicated test URL is set explicitly:
- *
+ * Opt-in live tests vs real Redis/PostgreSQL; skipped unless set:
  *   MACHIN_LIVE_REDIS_URL=redis://127.0.0.1:6379/0
  *   MACHIN_LIVE_PG_URL=postgres://127.0.0.1:5432/machin_live_test
- *   pnpm vitest run src/__tests__/adapters-live.test.ts
- *
- * Safety: actor ids are unique per run (and prefixed for Redis keys), the
- * PostgreSQL suite only ever touches one uniquely-named temporary table,
- * everything is cleaned up in `afterAll`, and the PostgreSQL database name
- * must contain "test" so a production URL cannot be used by accident.
+ * Ids/table are unique per run and cleaned up in afterAll; the PG
+ * database name must contain "test".
  */
 
 type TestContext = { count: number; name: string | null };
@@ -38,8 +31,7 @@ const testMachine = machine<TestContext>().define({
     activating: {
       entry: async (ctx, event: { name: string }) => {
         entryCalls += 1;
-        // Keep the write-ahead claim window open so the competing send
-        // overlaps this entry instead of merely running after it.
+        // Keep the claim window open so the competing send overlaps.
         await new Promise((resolve) => setTimeout(resolve, 30));
         return { ...ctx, name: event.name, count: ctx.count + 1 };
       },
@@ -58,112 +50,93 @@ type TestBound = BoundMachine<
 
 const runSuffix = `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
 
+beforeEach(() => {
+  entryCalls = 0;
+});
+
 async function settlePair<T>(
   first: Promise<T>,
   second: Promise<T>,
 ): Promise<{ winner: Awaited<T>; error: unknown }> {
   const results = await Promise.allSettled([first, second]);
   const fulfilled = results.filter(
-    (result): result is PromiseFulfilledResult<Awaited<T>> =>
-      result.status === "fulfilled",
+    (r): r is PromiseFulfilledResult<Awaited<T>> => r.status === "fulfilled",
   );
   const rejected = results.filter(
-    (result): result is PromiseRejectedResult => result.status === "rejected",
+    (r): r is PromiseRejectedResult => r.status === "rejected",
   );
   expect(fulfilled).toHaveLength(1);
   expect(rejected).toHaveLength(1);
-  const winner = fulfilled[0]?.value;
-  const error = rejected[0]?.reason;
-  if (winner === undefined) {
-    throw new Error("expected exactly one promise to fulfill");
-  }
-  return { winner, error };
+  if (!fulfilled[0]) throw new Error("expected exactly one promise to fulfill");
+  return { winner: fulfilled[0].value, error: rejected[0]?.reason };
 }
 
 async function expectConcurrentCreate(
-  machineA: TestBound,
-  machineB: TestBound,
+  a: TestBound,
+  b: TestBound,
   id: string,
 ): Promise<void> {
   const { winner, error } = await settlePair(
-    machineA.createActor(id, { count: 1, name: "first" }),
-    machineB.createActor(id, { count: 2, name: "second" }),
+    a.createActor(id, { count: 1, name: "first" }),
+    b.createActor(id, { count: 2, name: "second" }),
   );
-
   expect(error).toBeInstanceOf(ActorAlreadyExistsError);
   expect(winner.state).toBe("inactive");
-
-  const reloaded = await machineB.getActor(id);
+  const reloaded = await b.getActor(id);
   expect(reloaded?.state).toBe("inactive");
   expect(reloaded?.context).toEqual(winner.context);
 }
 
 async function expectCompetingSends(
-  machineA: TestBound,
-  machineB: TestBound,
+  a: TestBound,
+  b: TestBound,
   id: string,
 ): Promise<void> {
-  await machineA.createActor(id, { count: 0, name: null });
+  await a.createActor(id, { count: 0, name: null });
+  const first = await a.getActor(id);
+  const second = await b.getActor(id);
+  if (!first || !second) throw new Error("expected both actors to load");
 
-  const first = await machineA.getActor(id);
-  const second = await machineB.getActor(id);
-  if (!first || !second) {
-    throw new Error("expected both actors to load");
-  }
-
-  // Both actors hold the same stored version. The first write-ahead save
-  // claims the next version before its entry runs, so the competing send
-  // must conflict before its entry can execute.
+  // Same stored version: winner claims the next version before its entry
+  // runs, so the loser conflicts before its entry executes.
   const { winner, error } = await settlePair(
     first.send("activate", { name: "Ada" }),
     second.send("activate", { name: "Grace" }),
   );
-
   expect(error).toBeInstanceOf(ActorConflictError);
   expect(entryCalls).toBe(1);
   expect(winner.state).toBe("active");
   expect(winner.context.count).toBe(1);
   expect(["Ada", "Grace"]).toContain(winner.context.name);
 
-  const reloaded = await machineB.getActor(id);
+  const reloaded = await b.getActor(id);
   expect(reloaded?.state).toBe("active");
   expect(reloaded?.context).toEqual(winner.context);
+  if (!reloaded) throw new Error("expected actor to reload");
 
-  if (!reloaded) {
-    throw new Error("expected actor to reload");
-  }
-
-  // Conflict-and-reload: the reloaded actor can send again, and its entry
-  // runs exactly once more.
   const deactivated = await reloaded.send("deactivate");
   expect(deactivated.state).toBe("inactive");
   expect(deactivated.context.count).toBe(1);
-
   const reactivated = await deactivated.send("activate", { name: "Lin" });
   expect(reactivated.state).toBe("active");
   expect(reactivated.context).toEqual({ count: 2, name: "Lin" });
   expect(entryCalls).toBe(2);
-
-  const final = await machineA.getActor(id);
-  expect(final?.state).toBe("active");
-  expect(final?.context).toEqual({ count: 2, name: "Lin" });
+  expect((await a.getActor(id))?.context).toEqual({ count: 2, name: "Lin" });
 }
 
 const redisUrl = process.env.MACHIN_LIVE_REDIS_URL;
 
 describe.skipIf(!redisUrl)("live Redis adapter (opt-in)", () => {
-  async function connectRedis(url: string) {
-    return createClient({ url })
+  const connect = (url: string) =>
+    createClient({ url })
       .on("error", () => undefined)
       .connect();
-  }
-
-  type RedisClient = Awaited<ReturnType<typeof connectRedis>>;
+  type RedisClient = Awaited<ReturnType<typeof connect>>;
 
   let clientA: RedisClient | undefined;
   let clientB: RedisClient | undefined;
-  let machineA: TestBound | undefined;
-  let machineB: TestBound | undefined;
+  let machineA!: TestBound;
+  let machineB!: TestBound;
   const usedIds: string[] = [];
 
   function uniqueId(label: string): string {
@@ -172,12 +145,8 @@ describe.skipIf(!redisUrl)("live Redis adapter (opt-in)", () => {
     return id;
   }
 
-  // Shared one-shot barrier for save transactions: the GET inside each
-  // save's WATCH → GET → MULTI/EXEC sequence waits until both competing
-  // saves have read the same stored version, so the two transactions
-  // genuinely overlap and one EXEC must abort — instead of the loser
-  // merely noticing the newer version at GET time after the winner
-  // already committed. Later saves pass straight through.
+  // One-shot barrier: both saves' GETs wait until both have read the same
+  // version, forcing overlapping transactions. Later saves pass through.
   const saveBarrier = (() => {
     let arrivals = 0;
     let tripped = false;
@@ -186,9 +155,7 @@ describe.skipIf(!redisUrl)("live Redis adapter (opt-in)", () => {
       release = resolve;
     });
     return async function waitForBothSaves(): Promise<void> {
-      if (tripped) {
-        return;
-      }
+      if (tripped) return;
       arrivals += 1;
       if (arrivals === 2) {
         tripped = true;
@@ -218,34 +185,20 @@ describe.skipIf(!redisUrl)("live Redis adapter (opt-in)", () => {
     } as unknown as RedisClient;
   }
 
-  beforeEach(() => {
-    entryCalls = 0;
-  });
-
   beforeAll(async () => {
-    if (!redisUrl) {
-      throw new Error("MACHIN_LIVE_REDIS_URL is not set");
-    }
-    clientA = await connectRedis(redisUrl);
-    clientB = await connectRedis(redisUrl);
-    machineA = withRedis(testMachine, {
-      client: withSaveGetBarrier(clientA),
-    });
-    machineB = withRedis(testMachine, {
-      client: withSaveGetBarrier(clientB),
-    });
+    if (!redisUrl) throw new Error("MACHIN_LIVE_REDIS_URL is not set");
+    clientA = await connect(redisUrl);
+    clientB = await connect(redisUrl);
+    machineA = withRedis(testMachine, { client: withSaveGetBarrier(clientA) });
+    machineB = withRedis(testMachine, { client: withSaveGetBarrier(clientB) });
   }, 30_000);
 
   afterAll(async () => {
     try {
-      if (clientA && usedIds.length > 0) {
-        await clientA.del(usedIds);
-      }
+      if (clientA && usedIds.length > 0) await clientA.del(usedIds);
     } finally {
       for (const client of [clientA, clientB]) {
-        if (!client) {
-          continue;
-        }
+        if (!client) continue;
         try {
           await client.quit();
         } catch {
@@ -255,21 +208,12 @@ describe.skipIf(!redisUrl)("live Redis adapter (opt-in)", () => {
     }
   }, 30_000);
 
-  function boundMachines(): { a: TestBound; b: TestBound } {
-    if (!machineA || !machineB) {
-      throw new Error("live Redis machines were not initialized");
-    }
-    return { a: machineA, b: machineB };
-  }
-
   it("concurrent createActor calls produce exactly one actor", async () => {
-    const { a, b } = boundMachines();
-    await expectConcurrentCreate(a, b, uniqueId("create"));
+    await expectConcurrentCreate(machineA, machineB, uniqueId("create"));
   });
 
   it("competing sends conflict before entry, then reload and resend works", async () => {
-    const { a, b } = boundMachines();
-    await expectCompetingSends(a, b, uniqueId("sends"));
+    await expectCompetingSends(machineA, machineB, uniqueId("sends"));
   });
 });
 
@@ -288,30 +232,18 @@ describe.skipIf(!pgUrl)("live PostgreSQL adapter (opt-in)", () => {
     name: text("name"),
   });
 
-  function createPgDb(connection: string) {
-    return drizzle({ connection });
-  }
-
-  type PgDb = ReturnType<typeof createPgDb>;
-
   let rawPool: Pool | undefined;
-  let dbA: PgDb | undefined;
-  let dbB: PgDb | undefined;
-  let machineA: TestBound | undefined;
-  let machineB: TestBound | undefined;
+  let dbA: ReturnType<typeof drizzle> | undefined;
+  let dbB: ReturnType<typeof drizzle> | undefined;
+  let machineA!: TestBound;
+  let machineB!: TestBound;
 
   function uniqueId(label: string): string {
     return `live-${runSuffix}-${label}-${randomUUID()}`;
   }
 
-  beforeEach(() => {
-    entryCalls = 0;
-  });
-
   beforeAll(async () => {
-    if (!pgUrl) {
-      throw new Error("MACHIN_LIVE_PG_URL is not set");
-    }
+    if (!pgUrl) throw new Error("MACHIN_LIVE_PG_URL is not set");
     const database = decodeURIComponent(
       new URL(pgUrl).pathname.replace(/^\//, ""),
     );
@@ -336,17 +268,15 @@ describe.skipIf(!pgUrl)("live PostgreSQL adapter (opt-in)", () => {
       )
     `);
 
-    dbA = createPgDb(pgUrl);
-    dbB = createPgDb(pgUrl);
+    dbA = drizzle({ connection: pgUrl });
+    dbB = drizzle({ connection: pgUrl });
     machineA = withDrizzlePg(testMachine, { db: dbA, table: liveTable });
     machineB = withDrizzlePg(testMachine, { db: dbB, table: liveTable });
   }, 30_000);
 
   afterAll(async () => {
     try {
-      if (rawPool) {
-        await rawPool.query(`DROP TABLE IF EXISTS "${tableName}"`);
-      }
+      if (rawPool) await rawPool.query(`DROP TABLE IF EXISTS "${tableName}"`);
     } finally {
       await rawPool?.end().catch(() => undefined);
       await dbA?.$client.end().catch(() => undefined);
@@ -354,20 +284,11 @@ describe.skipIf(!pgUrl)("live PostgreSQL adapter (opt-in)", () => {
     }
   }, 30_000);
 
-  function boundMachines(): { a: TestBound; b: TestBound } {
-    if (!machineA || !machineB) {
-      throw new Error("live PostgreSQL machines were not initialized");
-    }
-    return { a: machineA, b: machineB };
-  }
-
   it("concurrent createActor calls produce exactly one row", async () => {
-    const { a, b } = boundMachines();
-    await expectConcurrentCreate(a, b, uniqueId("create"));
+    await expectConcurrentCreate(machineA, machineB, uniqueId("create"));
   });
 
   it("competing sends conflict before entry, then reload and resend works", async () => {
-    const { a, b } = boundMachines();
-    await expectCompetingSends(a, b, uniqueId("sends"));
+    await expectCompetingSends(machineA, machineB, uniqueId("sends"));
   });
 });

@@ -15,9 +15,8 @@ export { BoundMachineImpl };
 // ============================================================
 
 /**
- * System fields that are required in the table but not part of context.
- * `version` is the optimistic-concurrency version: it starts at `0` and
- * increments by exactly 1 on every save.
+ * System fields required in the table but not part of context.
+ * `version` starts at 0 and increments by 1 on every save.
  */
 export const SYSTEM_FIELDS = [
   "id",
@@ -58,11 +57,7 @@ export type ValidateContext<TContext, TTable> =
       : false
     : false;
 
-/**
- * Validate that the table carries every required system column with a
- * compatible select type: string id/state/errorMessage, Date timestamps,
- * numeric version.
- */
+/** Whether the table carries every system column with a compatible type. */
 export type ValidateSystemColumns<TTable> =
   TableSelect<TTable> extends {
     id: string;
@@ -85,11 +80,7 @@ type UpdateQuery = Promise<unknown> & {
   run?: () => unknown;
 };
 
-/**
- * Extract a verified affected-row count from a `run()` result
- * (better-sqlite3 `changes`, libsql `rowsAffected`, pg `rowCount`).
- * Returns `undefined` when the result reports no usable count.
- */
+/** Affected-row count from a `run()` result, if reported. */
 function reportedAffectedRows(result: unknown): number | undefined {
   if (!result || typeof result !== "object") {
     return undefined;
@@ -143,7 +134,7 @@ export interface DrizzleDatabase {
 // Validation / Parsing Helpers
 // ============================================================
 
-/** Drizzle columns expose `dataType`/`columnType`; other table-native keys (e.g. `enableRLS` on pg tables) do not. */
+/** Keys whose value looks like a Drizzle column (`dataType`/`columnType`). */
 export function getColumnKeys(table: DrizzleTable): string[] {
   const record = table as unknown as Record<string, unknown>;
   const keys = Object.keys(record);
@@ -232,12 +223,8 @@ function parseStoredVersion(id: string, value: unknown): number {
 }
 
 /**
- * The version a `save` writes: the snapshot's version is the *new* stored
- * version, so it must be at least 1 (version 0 is the freshly-created
- * state and has no predecessor to compare-and-swap against — saving it
- * would reset the stored version without a bump). A legacy snapshot with
- * no version is treated as the successor of version 0, upgrading a
- * pre-version stored row exactly once.
+ * Version a `save` writes: must be ≥1 (0 is freshly created, with no
+ * predecessor to CAS against); a missing version means successor of 0.
  */
 function versionToWrite(id: string, version: number | undefined): number {
   if (version === undefined) {
@@ -302,31 +289,17 @@ function stripSystemFields(context: unknown): Record<string, unknown> {
   return stripped;
 }
 
-// ============================================================
-// Types for database abstraction
-// ============================================================
-
-/**
- * Configuration for Drizzle adapter
- */
+/** Configuration for Drizzle adapter. */
 export interface DrizzleAdapterConfig<TTable extends DrizzleTable> {
   db: DrizzleDatabase;
   table: TTable;
 }
 
 /**
- * Creates a Drizzle adapter that implements the Adapter interface.
- *
- * Concurrency: rows carry a `version` column starting at 0. Creating is a
- * single INSERT; a unique violation is mapped to `ActorAlreadyExistsError`
- * only when a row with that id actually exists, so unique context columns
- * surface their original error instead. Saving updates
- * `WHERE id = ? AND coalesce(version, 0) = ?` (expected = new version - 1)
- * and requires a verified affected row — via `RETURNING` or a `run()`
- * row count — so stale writers get `ActorConflictError` and drivers that
- * report neither are refused with `AdapterConfigError` before the update
- * runs. `save` expects the successor version (at least 1); a legacy
- * snapshot without a version is treated as the successor of 0.
+ * Drizzle adapter. Create is one INSERT (duplicate id →
+ * `ActorAlreadyExistsError`; unique context errors propagate). Save is a
+ * CAS UPDATE on `version` requiring a verified affected row; stale
+ * writers get `ActorConflictError`, unverifiable drivers are refused.
  */
 export class DrizzleAdapter<
   TContext,
@@ -419,8 +392,7 @@ export class DrizzleAdapter<
   ): Promise<Snapshot<TContext, TStates>> {
     const now = new Date();
 
-    // System fields are written last so a context value can never
-    // override them, even when a caller smuggles one in at runtime.
+    // System fields last so context can never override them.
     const insertData = {
       ...stripSystemFields(context),
       id,
@@ -435,9 +407,8 @@ export class DrizzleAdapter<
       await this.db.insert(this.table).values(insertData);
     } catch (error) {
       if (isUniqueViolation(error)) {
-        // Only a duplicate *id* is ActorAlreadyExistsError. A unique
-        // context column failing for a fresh id keeps the original
-        // driver error, so callers can tell the two apart.
+        // Only a duplicate id is ActorAlreadyExistsError; unique context
+        // failures keep the original driver error.
         let existing: Snapshot<TContext, TStates> | null = null;
         try {
           existing = await this.load(id);
@@ -478,8 +449,7 @@ export class DrizzleAdapter<
       version: newVersion,
     };
 
-    // coalesce: legacy rows may carry NULL in a nullable version column
-    // and load as version 0, so they must still match expectedVersion 0.
+    // coalesce: legacy NULL versions load as 0 and must match expected 0.
     const query = this.db
       .update(this.table)
       .set(updateData)
@@ -509,8 +479,7 @@ export class DrizzleAdapter<
       return;
     }
 
-    // Refuse before executing the query: without a verified affected-row
-    // count a stale writer would silently succeed (and run its entry).
+    // Refuse before executing: unverified updates let stale writers succeed.
     throw unverifiableUpdateError();
   }
 }

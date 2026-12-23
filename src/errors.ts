@@ -6,14 +6,8 @@ export class ActorAlreadyExistsError extends Error {
 }
 
 /**
- * Thrown when a write is based on a stale snapshot version.
- *
- * Built-in adapters perform an atomic compare-and-swap on the snapshot
- * `version`: a save only succeeds when the stored version is exactly one
- * less than the version being written. When two actors were loaded from the
- * same version, only the first writer wins; the other receives this error
- * instead of silently overwriting the first writer's state. No automatic
- * retry is attempted by machin — reload the actor and re-send explicitly.
+ * Thrown on a stale-version write: adapters CAS on `version`, so only the
+ * first writer wins. No auto-retry by machin — reload and re-send.
  */
 export class ActorConflictError extends Error {
   readonly id: string;
@@ -40,10 +34,9 @@ export class ActorConflictError extends Error {
 }
 
 /**
- * Thrown when a persisted snapshot cannot be trusted: malformed JSON,
- * missing/invalid system fields, invalid dates, or a state that is not part
- * of the machine definition. Older snapshots that merely lack newer fields
- * (`errorMessage`, `version`) are not invalid — they load with defaults.
+ * Thrown when a persisted snapshot is malformed or invalid (bad JSON,
+ * fields, dates, or unknown state). Snapshots merely missing newer
+ * fields (`errorMessage`, `version`) load with defaults.
  */
 export class InvalidSnapshotError extends Error {
   constructor(message: string) {
@@ -53,8 +46,7 @@ export class InvalidSnapshotError extends Error {
 }
 
 /**
- * Thrown when an adapter is bound to a table/client that does not provide
- * the required system fields (for Drizzle tables: `id`, `state`,
+ * Thrown when a table/client lacks required system fields (`id`, `state`,
  * `errorMessage`, `createdAt`, `updatedAt`, `version`).
  */
 export class AdapterConfigError extends Error {
@@ -65,9 +57,8 @@ export class AdapterConfigError extends Error {
 }
 
 /**
- * Thrown when a machine definition is structurally invalid at runtime
- * (for example a transition targeting an unknown state), or when entry
- * execution loops through unbounded chained entries.
+ * Thrown for a structurally invalid machine definition or unbounded
+ * chained entries.
  */
 export class MachineDefinitionError extends Error {
   constructor(message: string) {

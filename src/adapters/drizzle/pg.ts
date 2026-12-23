@@ -16,15 +16,9 @@ import {
  * Binds a machine definition to a Drizzle PostgreSQL table, creating a BoundMachine
  * that can create, load, and persist actors.
  *
- * The table must provide the system columns `id`, `state`, `errorMessage`,
- * `createdAt`, `updatedAt` and `version` (integer, default 0) alongside the
- * context columns; missing or mistyped system columns are rejected here
- * (also at compile time via `ValidateSystemColumns`). Creation is a single
- * atomic INSERT — only a duplicate id becomes `ActorAlreadyExistsError`,
- * unique context columns keep their original error — and saves are
- * compare-and-swap UPDATEs whose affected row is verified via `RETURNING`
- * (or a `run()` row count), so concurrent writers get
- * `ActorConflictError` instead of lost updates.
+ * Table must provide system columns `id`, `state`, `errorMessage`,
+ * `createdAt`, `updatedAt`, `version` (integer, default 0); saves are
+ * compare-and-swap UPDATEs, so stale writers get `ActorConflictError`.
  *
  * @param machineDefinition - The machine definition created by machine()
  * @param config - Drizzle configuration with db instance and table
