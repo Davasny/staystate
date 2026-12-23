@@ -140,7 +140,7 @@ describe.skipIf(!redisUrl)("live Redis adapter (opt-in)", () => {
   const usedIds: string[] = [];
 
   function uniqueId(label: string): string {
-    const id = `machin:live-test:${runSuffix}:${label}:${randomUUID()}`;
+    const id = `staystate:live-test:${runSuffix}:${label}:${randomUUID()}`;
     usedIds.push(id);
     return id;
   }

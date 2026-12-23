@@ -7,7 +7,7 @@ export class ActorAlreadyExistsError extends Error {
 
 /**
  * Thrown on a stale-version write: adapters CAS on `version`, so only the
- * first writer wins. No auto-retry by machin — reload and re-send.
+ * first writer wins. No auto-retry by staystate — reload and re-send.
  */
 export class ActorConflictError extends Error {
   readonly id: string;

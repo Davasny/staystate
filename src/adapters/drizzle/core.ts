@@ -166,7 +166,7 @@ function validateTableColumns(table: DrizzleTable): string[] {
   if (missing.length > 0) {
     throw new AdapterConfigError(
       `Drizzle table is missing required system column(s): ${missing.join(", ")}. ` +
-        "machin requires columns id (text/uuid), state (text), errorMessage (text), " +
+        "staystate requires columns id (text/uuid), state (text), errorMessage (text), " +
         "createdAt (timestamp), updatedAt (timestamp) and version (integer, default 0).",
     );
   }
@@ -180,7 +180,7 @@ function validateTableColumns(table: DrizzleTable): string[] {
     ) {
       throw new AdapterConfigError(
         `Drizzle column "${field}" has incompatible type "${dataType}": ` +
-          `machin expects a ${EXPECTED_DATA_TYPES[field]} column for "${field}" ` +
+          `staystate expects a ${EXPECTED_DATA_TYPES[field]} column for "${field}" ` +
           "(timestamps must use a Date mode, e.g. timestamp() in Postgres or " +
           'integer({ mode: "timestamp" }) in SQLite).',
       );

@@ -5,6 +5,6 @@ services:
     ports:
       - "5432:5432"
     environment:
-      POSTGRES_DB: "machin"
-      POSTGRES_USER: "machin"
-      POSTGRES_PASSWORD: "machin_password"
+      POSTGRES_DB: "staystate"
+      POSTGRES_USER: "staystate"
+      POSTGRES_PASSWORD: "staystate_password"

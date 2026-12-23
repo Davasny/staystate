@@ -27,7 +27,7 @@ import {
  * @example
  * ```ts
  * import { integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
- * import { withDrizzlePg } from "machin/drizzle/pg";
+ * import { withDrizzlePg } from "staystate/drizzle/pg";
  *
  * const subscriptionsTable = pgTable("subscriptions", {
  *   id: uuid().primaryKey(),

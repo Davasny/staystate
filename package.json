@@ -1,5 +1,5 @@
 {
-  "name": "machin",
+  "name": "staystate",
   "version": "2.0.0-rc3",
   "description": "TypeScript state machine library with first-class persistence support",
   "type": "module",
@@ -44,6 +44,7 @@
     "publish:local": "yalc publish"
   },
   "keywords": [
+    "staystate",
     "state-machine",
     "typescript",
     "persistence",
@@ -54,7 +55,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Davasny/machin.git"
+    "url": "git+https://github.com/Davasny/staystate.git"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.10",

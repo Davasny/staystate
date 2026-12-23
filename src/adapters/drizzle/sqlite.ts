@@ -27,7 +27,7 @@ import {
  * @example
  * ```ts
  * import { sqliteTable, text, integer } from "drizzle-orm/sqlite-core";
- * import { withDrizzleSQLite } from "machin/drizzle/sqlite";
+ * import { withDrizzleSQLite } from "staystate/drizzle/sqlite";
  *
  * const subscriptionsTable = sqliteTable("subscriptions", {
  *   id: text("id").primaryKey(),

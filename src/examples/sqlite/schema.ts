@@ -20,7 +20,7 @@ import type { subscribeMachineConfig } from "../subscribe-machine-config.js";
 type SubscriptionState = InferStates<typeof subscribeMachineConfig>;
 
 export const subscriptionsTable = sqliteTable("subscriptions", {
-  // System fields (required by machin)
+  // System fields (required by staystate)
   id: text("id")
     .primaryKey()
     .$defaultFn(() => uuidv7()),

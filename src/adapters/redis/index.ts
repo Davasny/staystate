@@ -611,7 +611,7 @@ export class RedisAdapter<TContext, TStates extends string> {
  * @example
  * ```ts
  * import { createClient } from 'redis';
- * import { withRedis } from 'machin/redis';
+ * import { withRedis } from 'staystate/redis';
  *
  * const redis = await createClient().connect();
  *

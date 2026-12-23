@@ -1,22 +1,22 @@
-# machin
+# staystate
 
 <p align="center">
 TypeScript state machines with built-in persistence.
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/machin"><img alt="npm" src="https://img.shields.io/npm/v/machin?style=flat-square" /></a>
-  <a href="https://github.com/Davasny/machin/actions/workflows/release.yml">
-    <img alt="Build" src="https://img.shields.io/github/actions/workflow/status/Davasny/machin/release.yml?style=flat-square" />
+  <a href="https://www.npmjs.com/package/staystate"><img alt="npm" src="https://img.shields.io/npm/v/staystate?style=flat-square" /></a>
+  <a href="https://github.com/Davasny/staystate/actions/workflows/release.yml">
+    <img alt="Build" src="https://img.shields.io/github/actions/workflow/status/Davasny/staystate/release.yml?style=flat-square" />
   </a>
-  <img alt="License" src="https://img.shields.io/npm/l/machin?style=flat-square" />
+  <img alt="License" src="https://img.shields.io/npm/l/staystate?style=flat-square" />
 </p>
 
 ---
 
 State machines are great for modeling complex workflows. But persisting them usually means gluing together a state machine library, a database layer, and custom sync logic.
 
-machin handles both. Define your machine, pick a storage adapter, and your state transitions are automatically persisted. No manual saves.
+staystate handles both. Define your machine, pick a storage adapter, and your state transitions are automatically persisted. No manual saves.
 
 ## Features
 
@@ -28,15 +28,15 @@ machin handles both. Define your machine, pick a storage adapter, and your state
 ## Installation
 
 ```bash
-npm install machin
+npm install staystate
 ```
 
 ## Quick example
 
 ```typescript
 import { integer, pgTable, text, timestamp } from "drizzle-orm/pg-core";
-import { machine, type InferStates } from "machin";
-import { withDrizzlePg } from "machin/drizzle/pg";
+import { machine, type InferStates } from "staystate";
+import { withDrizzlePg } from "staystate/drizzle/pg";
 
 type Context = { customerId: string | null };
 
@@ -57,7 +57,7 @@ const orderMachine = machine<Context>().define({
   },
 });
 
-// The table carries machin's system columns plus one column per context field.
+// The table carries staystate's system columns plus one column per context field.
 const ordersTable = pgTable("orders", {
   id: text().primaryKey(),
   state: text().$type<InferStates<typeof orderMachine>>().notNull(),
@@ -95,7 +95,7 @@ if (actor.can("confirm", { customerId: "customer-456" })) {
 Context filtering in practice (`start` is omitted while `ready` is `false`; `reset` is unguarded on the same state):
 
 ```typescript
-import { withRedis } from "machin/redis";
+import { withRedis } from "staystate/redis";
 
 const jobMachine = machine<{ ready: boolean }>().define({
   initial: "idle",
@@ -168,7 +168,7 @@ const paymentMachine = machine<PaymentContext>().define({
 
 ## Entries, automatic chains, and write-ahead saves
 
-- Before an entry runs, machin persists the entering state with the next snapshot version (a *write-ahead* save). The entry then runs, and its `onSuccess`/`onError` target is followed automatically within the same `send()` (or `createActor()` for the initial state) — including that target's entry, and so on.
+- Before an entry runs, staystate persists the entering state with the next snapshot version (a *write-ahead* save). The entry then runs, and its `onSuccess`/`onError` target is followed automatically within the same `send()` (or `createActor()` for the initial state) — including that target's entry, and so on.
 - The initial state's entry runs at `createActor()` time; loading an actor with `getActor()` never replays an entry.
 - Initial entries and automatically chained entries (`onSuccess`/`onError` targets) receive **no payload** — the type system rejects definitions where such an entry requires one. Only the first entry reached by an explicit `send()` receives that event's payload.
 - Keep automatic chains acyclic: a state entered automatically (initially or via `onSuccess`/`onError`) must not be re-entered automatically within the same chain — the first repeat is rejected before its save or entry runs again. Use an explicit event for another pass through a state.
@@ -195,10 +195,10 @@ if (actor?.state === "processing") {
 
 Built-in adapters save with an atomic compare-and-swap on the snapshot `version` (starting at `0`, incremented by 1 on every save). If two actor copies were loaded from the same version, only the first writer wins; the other's `send()` rejects with `ActorConflictError` — at the write-ahead save, before its entry runs, when the target has an entry. A conflict can also surface at the final save, after the entry already ran (another writer loaded after the write-ahead save and advanced the actor in between): the entry's external side effects may already have happened, so reconcile before deciding what to do next.
 
-machin never retries for you, and blindly retrying the same `send()` on the same stale actor will just conflict again. Reload the actor, inspect its current state and context, and then send explicitly if the event is still valid:
+staystate never retries for you, and blindly retrying the same `send()` on the same stale actor will just conflict again. Reload the actor, inspect its current state and context, and then send explicitly if the event is still valid:
 
 ```typescript
-import { ActorConflictError } from "machin";
+import { ActorConflictError } from "staystate";
 
 try {
   await actor.send("confirm", { customerId: "customer-456" });
@@ -238,7 +238,7 @@ onError: [
 ### Postgres
 
 ```typescript
-import { withDrizzlePg } from "machin/drizzle/pg";
+import { withDrizzlePg } from "staystate/drizzle/pg";
 
 const boundMachine = withDrizzlePg(orderMachine, { db, table: ordersTable });
 ```
@@ -246,7 +246,7 @@ const boundMachine = withDrizzlePg(orderMachine, { db, table: ordersTable });
 ### SQLite
 
 ```typescript
-import { withDrizzleSQLite } from "machin/drizzle/sqlite";
+import { withDrizzleSQLite } from "staystate/drizzle/sqlite";
 
 const boundMachine = withDrizzleSQLite(orderMachine, { db, table: sqliteOrdersTable }); // your SQLite table
 ```
@@ -255,7 +255,7 @@ const boundMachine = withDrizzleSQLite(orderMachine, { db, table: sqliteOrdersTa
 
 ```typescript
 import { createClient } from "redis";
-import { withRedis } from "machin/redis";
+import { withRedis } from "staystate/redis";
 
 const client = await createClient({ url: "redis://localhost:6379" }).connect();
 const boundMachine = withRedis(orderMachine, { client });
@@ -268,14 +268,14 @@ Writes require an atomic client — there is no non-atomic fallback:
 
 ## Table schema
 
-A Drizzle table needs machin's system columns — `id` (text/uuid, primary key), `state` (text), `errorMessage` (text, required; `""` means no current error), `createdAt`/`updatedAt` (timestamps), and `version` (integer, `NOT NULL DEFAULT 0`) — plus one column for each context field, named after the context property (or mapped explicitly). Context fields must not reuse system column names. Missing or mistyped system columns are rejected at bind time (`AdapterConfigError`).
+A Drizzle table needs staystate's system columns — `id` (text/uuid, primary key), `state` (text), `errorMessage` (text, required; `""` means no current error), `createdAt`/`updatedAt` (timestamps), and `version` (integer, `NOT NULL DEFAULT 0`) — plus one column for each context field, named after the context property (or mapped explicitly). Context fields must not reuse system column names. Missing or mistyped system columns are rejected at bind time (`AdapterConfigError`).
 
 Context is persisted data, so keep it plain: values must fit their columns' types in Drizzle, and in Redis the context must be JSON-safe — the adapter rejects functions, `undefined`, symbols, bigints, non-finite numbers, cycles, `Date`s, and class instances instead of silently corrupting them. Serialize such values yourself before storing them in context.
 
 ## Type inference utilities
 
 ```typescript
-import { machine, InferStates, InferEvents, InferContext } from "machin";
+import { machine, InferStates, InferEvents, InferContext } from "staystate";
 
 const myMachine = machine<{ count: number }>().define({
   initial: "idle",
