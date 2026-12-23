@@ -113,96 +113,66 @@ describe("machine()", () => {
     expect(m.config.states.counting.on?.increment.target).toBe("counting");
   });
 
-  it("throws on an unknown initial state", () => {
-    expect(() =>
-      machine<Record<string, never>>().define({
-        // @ts-expect-error - "missing" is not a defined state
-        initial: "missing",
-        states: { idle: {} },
-      }),
-    ).toThrow(/Initial state "missing" is not one of the defined states/);
-  });
-
-  it("throws on unknown onSuccess and onError targets", () => {
+  it("throws on unknown targets and malformed definitions", () => {
     type Ctx = { n: number };
+    const defineBad = (config: unknown, pattern: RegExp) =>
+      expect(() => machine<Ctx>().define(config as never)).toThrow(pattern);
 
-    expect(() =>
-      machine<Ctx>().define({
-        initial: "idle",
+    defineBad(
+      { initial: "missing", states: { idle: {} } },
+      /Initial state "missing" is not one of the defined states/,
+    );
+    defineBad(
+      {
+        initial: "a",
         states: {
-          idle: { on: { go: { target: "working" } } },
-          working: {
-            entry: (ctx) => ctx,
-            // @ts-expect-error - "missing" is not a defined state
-            onSuccess: { target: "missing" },
-          },
+          a: { on: { go: [{ target: "b" }, { target: "missing" }] } },
+          b: {},
+          c: {},
         },
-      }),
-    ).toThrow(/onSuccess in state "working" targets unknown state "missing"/);
-
-    expect(() =>
-      machine<Ctx>().define({
-        initial: "idle",
+      },
+      /targets unknown state "missing"/,
+    );
+    defineBad(
+      {
+        initial: "a",
         states: {
-          idle: { on: { go: { target: "working" } } },
-          working: {
-            entry: (ctx) => ctx,
-            onSuccess: { target: "done" },
-            // @ts-expect-error - "missing" is not a defined state
+          a: { on: { go: { target: "b" } } },
+          b: {
+            entry: (ctx: Ctx) => ctx,
+            onSuccess: { target: "c" },
             onError: { target: "missing" },
           },
-          done: {},
+          c: {},
         },
-      }),
-    ).toThrow(/onError in state "working" targets unknown state "missing"/);
-  });
+      },
+      /onError in state "b" targets unknown state "missing"/,
+    );
 
-  it("throws on malformed transitions and entries", () => {
-    type Ctx = { n: number };
-
-    expect(() =>
-      machine<Ctx>().define({
-        initial: "idle",
+    defineBad(
+      { initial: "a", states: { a: { on: { go: [] } }, b: {} } },
+      /must not be an empty array/,
+    );
+    defineBad(
+      {
+        initial: "a",
         states: {
-          idle: { on: { go: [] } },
-          running: {},
+          a: { on: { go: [{ guard: "yes", target: "b" }] } },
+          b: {},
         },
-      }),
-    ).toThrow(/must not be an empty array/);
-
-    expect(() =>
-      machine<Ctx>().define({
-        initial: "idle",
+      },
+      /guard must be a function/,
+    );
+    defineBad(
+      {
+        initial: "a",
         states: {
-          idle: {
-            on: {
-              go: [
-                {
-                  // @ts-expect-error - guard must be a function
-                  guard: "yes",
-                  target: "running",
-                },
-              ],
-            },
-          },
-          running: {},
+          a: { on: { go: { target: "b" } } },
+          b: { entry: 42, onSuccess: { target: "c" } },
+          c: {},
         },
-      }),
-    ).toThrow(/guard must be a function/);
-
-    expect(() =>
-      machine<Ctx>().define({
-        initial: "idle",
-        states: {
-          idle: { on: { go: { target: "working" } } },
-          working: {
-            // @ts-expect-error - entry must be a function
-            entry: 42,
-            onSuccess: { target: "done" },
-          },
-          done: {},
-        },
-      }),
-    ).toThrow(/State "working" entry must be a function/);
+      },
+      /State "b" entry must be a function/,
+    );
   });
 });

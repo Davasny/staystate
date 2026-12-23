@@ -108,13 +108,9 @@ function validateTransitionTargets(
 }
 
 /**
- * Runtime counterpart of the compile-time checks in
- * `ValidatedMachineConfig`: unknown transition targets (including inside
- * `on` arrays) and malformed definitions reachable from JavaScript or type
- * assertions fail loudly here instead of being silently ignored at send
- * time. Entry payload requirements for initial/chained entries are a
- * type-level contract — at runtime those entries are called with
- * `undefined`, as documented.
+ * Runtime counterpart of `ValidatedMachineConfig`: malformed definitions
+ * (reachable from JavaScript or assertions) fail here, not at send time.
+ * Initial/chained entry payloads remain a type-level contract only.
  */
 function validateMachineConfig(config: {
   initial: string;

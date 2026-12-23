@@ -99,10 +99,7 @@ type InvalidEventTarget<TStateNodes> = {
     : never;
 }[keyof TStateNodes];
 
-/**
- * Union of the entry payloads required by every branch of one transition
- * (`undefined` from plain or payload-free targets stripped).
- */
+/** Union of entry payloads required by a transition's branches (`undefined` stripped). */
 type EntryPayloadUnionForTransition<TStateNodes, TTransition> =
   ExtractTargets<TTransition> extends infer TTarget
     ? TTarget extends keyof TStateNodes & string
@@ -111,14 +108,9 @@ type EntryPayloadUnionForTransition<TStateNodes, TTransition> =
     : never;
 
 /**
- * One branch is invalid when it annotates a concrete guard payload that
- * the transition's whole entry-payload union is not assignable to. The
- * same payload is passed to every guard evaluated for the event and then
- * to the selected branch's entry, so a guard on one branch may receive
- * payloads intended for other branches: its annotation must accept all
- * of them. Annotating the full union (discriminant idiom) passes. When
- * no branch target requires an entry payload, and for unannotated
- * (`unknown`) guard payloads, any guard annotation is acceptable.
+ * Invalid when a branch's annotated guard payload cannot accept the
+ * transition's whole entry-payload union: the same payload reaches every
+ * guard evaluated for the event. No entry payload / `unknown` guard: valid.
  */
 type GuardBranchIsInvalid<TBranch, TEntryPayloadUnion> = TBranch extends unknown
   ? ExtractGuardPayload<TBranch> extends infer TGuardPayload
@@ -159,10 +151,8 @@ type InvalidGuardPayload<TStateNodes> = {
     : never;
 }[keyof TStateNodes];
 
-/**
- * Chained entries (an `onSuccess`/`onError` target with an `entry`) run
- * without a payload, so their entry must accept `undefined` as payload.
- */
+/** Chained (`onSuccess`/`onError` target) entries run payload-free, so
+ * they must accept `undefined` as payload. */
 type InvalidChainedEntryTarget<
   TStateNodes,
   TProp extends "onSuccess" | "onError",
@@ -180,10 +170,8 @@ type InvalidChainedEntryTarget<
     : never;
 }[keyof TStateNodes];
 
-/**
- * An entry on the initial state runs when the actor is created, without a
- * payload, so it must accept `undefined` as payload.
- */
+/** The initial entry runs at creation without a payload, so it must
+ * accept `undefined` as payload. */
 type InvalidInitialEntryPayload<
   TStateNodes,
   TInitial extends string,
@@ -297,12 +285,9 @@ type ValidateSuccessTargets<TContext, TStates, TInitial extends string> =
  * - Entry return type must have exactly the same keys as TContext (no extra, no missing)
  * - Entry return values must be assignable to TContext values (allows narrower types)
  * - Throwing functions (never return type) are always valid
- * - Every transition target (`on`, including arrays, `onSuccess`, `onError`)
- *   must be one of the defined states
- * - A branch guard's annotated payload must accept its target's entry
- *   payload (entry payload assignable to the annotation)
- * - Entries reachable without a payload (initial state, chained
- *   `onSuccess`/`onError` targets) must accept `undefined` as payload
+ * - Every transition target must be one of the defined states
+ * - A guard's annotated payload must accept the target entry payload
+ * - Initial/chained entries (run without a payload) must accept `undefined`
  *
  * Examples:
  * - `{ stripeCustomerId: string }` → `{ stripeCustomerId: string | undefined }` ✅ (narrower value)
@@ -369,17 +354,10 @@ export interface EventTransitionBranch<
   TPayload,
 > extends TransitionTarget<TStates> {
   /**
-   * Guard payload types are never inferred from the target: annotate the
-   * parameter with the concrete payload shape (usually the target entry's
-   * payload type, or the shape this branch needs when the target is a plain
-   * state). An unannotated payload is `unknown`; reading properties from it
-   * is a compile error. When no branch target has an entry requiring a
-   * payload, a concrete annotation also becomes the `send`/`can` payload
-   * type — see `PayloadForEvent`.
-   *
-   * Method syntax (bivariant) so a guard may annotate its payload with the
-   * concrete entry payload type even where the loose input constraint only
-   * knows the payload as `unknown`.
+   * Annotate the payload parameter: it is never inferred from the target
+   * (unannotated = `unknown`). With no entry payload required, a concrete
+   * annotation becomes the `send`/`can` payload (see `PayloadForEvent`).
+   * Method syntax (bivariant) allows the concrete entry payload type here.
    */
   guard?(ctx: TContext, payload: TPayload): boolean;
 }
@@ -464,8 +442,7 @@ type EventTransitionBranchForTarget<
 > =
   ExtractEntryPayload<TStateNodes[TTarget]> extends infer TPayload
     ? { target: TTarget } & ([TPayload] extends [undefined]
-        ? // Plain or payload-free entry target: the guard payload is the
-          // branch's own annotation, so allow any (see PayloadForEvent).
+        ? // Plain/payload-free target: guard payload is the branch's own annotation.
           { guard?(ctx: TContext, payload: unknown): boolean }
         : { guard?: (ctx: TContext, payload: TPayload) => boolean })
     : never;
@@ -734,13 +711,8 @@ export type TargetStateForEvent<TStateNodes, TEvent extends string> = {
 }[keyof TStateNodes];
 
 /**
- * Extract payload type from entry function of a state.
- *
- * Payload-free entries — functions taking fewer than two parameters, such
- * as `(ctx) => ...` or `() => { throw ... }` — yield `undefined`, meaning
- * `send` needs no payload argument for transitions into that state. Entries
- * with a second parameter yield that parameter's type (which may itself be
- * explicitly `undefined`).
+ * Payload type from a state's entry: the second parameter's type, or
+ * `undefined` for entries taking fewer than two parameters.
  */
 export type ExtractEntryPayload<TStateNode> = TStateNode extends {
   entry: infer TEntry;
@@ -753,20 +725,12 @@ export type ExtractEntryPayload<TStateNode> = TStateNode extends {
   : undefined;
 
 /**
- * Extract a guard's declared payload type from one transition branch.
- *
- * Guards do not get their payload type inferred: an unannotated second
- * parameter is `unknown` (accessing its properties is a compile error —
- * annotate it, e.g. `(ctx, payload: { code: string }) => ...`). A
- * concrete annotation contributes to `send`/`can` arity only when no
- * target entry requires a payload; `unknown` contributes `undefined`,
- * preserving the arity the target entry alone would give. Context-only
- * guards (one parameter) contribute `undefined`.
+ * A guard's declared payload type, or `undefined` when unannotated
+ * (`unknown`), absent, or context-only. It only drives `send`/`can` arity
+ * when no target entry requires a payload.
  */
 type GuardPayloadFromArgs<TArgs> =
-  // Indexed access also covers defaulted/optional second parameters,
-  // which appear as optional tuple elements (declared type | undefined)
-  // and so fail required-element tuple patterns.
+  // Indexed access also covers defaulted/optional parameters.
   TArgs extends readonly unknown[]
     ? 1 extends keyof TArgs
       ? TArgs[1]
@@ -808,12 +772,9 @@ type EntryPayloadForEvent<TStateNodes, TEvent extends string> =
     : undefined;
 
 /**
- * Entry payloads take precedence: a wider guard annotation (e.g. a guard
- * accepting `{ name }` for an entry requiring `{ name, amount }`) must
- * not widen the required payload to `{ name } | { name, amount }`, which
- * would let callers omit `amount` the entry needs. Guard annotations
- * only supply the payload when no target entry requires one (plain
- * targets), where the annotated guard payload is the payload.
+ * Entry payloads take precedence over guard annotations (a wider guard
+ * annotation must not let callers omit payload the entry needs); guard
+ * annotations only supply the payload for plain targets.
  */
 type RawPayloadForEvent<TStateNodes, TEvent extends string> =
   Exclude<
@@ -826,19 +787,11 @@ type RawPayloadForEvent<TStateNodes, TEvent extends string> =
     : never;
 
 /**
- * Get payload for an event from its targets' entry functions, falling
- * back to its branches' concrete guard annotations when no target entry
- * requires a payload.
- *
- * The same event name may target an entry state from one state and a plain
- * state from another, and a guarded branch may fall back to a plain target.
- * The `undefined` contributed by plain targets and payload-free branches is
- * not part of the result when anything requires a payload: if an entry (or
- * a guard-only annotation) requires a payload, `send` and `can` require
- * that payload (the actor type cannot know which state is current, and the
- * same payload is passed to every guard evaluated for the event). When
- * nothing requires a payload, the result is exactly `undefined` and
- * `send`/`can` take no payload argument.
+ * Payload for an event: its targets' entry payloads, or concrete guard
+ * annotations when no entry requires one. `undefined` from plain or
+ * payload-free targets is dropped when anything requires a payload
+ * (the same payload reaches every guard and the selected entry); when
+ * nothing does, the result is `undefined` (no payload argument).
  */
 export type PayloadForEvent<TStateNodes, TEvent extends string> =
   RawPayloadForEvent<TStateNodes, TEvent> extends infer Raw
@@ -881,15 +834,10 @@ export interface Snapshot<TContext, TStates extends string> {
   createdAt: Date;
   updatedAt: Date;
   /**
-   * Optimistic-concurrency version. Built-in adapters always set it: it
-   * starts at `0` on create and increments by exactly 1 on every save.
-   * Snapshots persisted before versions existed may lack it; built-in
-   * adapters treat a missing version as `0`.
-   *
-   * When `save` receives a snapshot with version `N`, it must persist it
-   * only if the stored version is exactly `N - 1` (atomic compare-and-swap)
-   * and throw `ActorConflictError` otherwise. Custom adapters that ignore
-   * `version` keep working unchanged, but get no stale-write protection.
+   * Optimistic-concurrency version: `0` on create, +1 per save (missing
+   * on legacy snapshots = `0`). `save` of version `N` must persist only
+   * if the stored version is `N - 1`, else throw `ActorConflictError`.
+   * Adapters ignoring `version` lose stale-write protection.
    */
   version?: number;
 }
@@ -901,10 +849,7 @@ export interface Adapter<TContext, TStates extends string> {
     state: TStates,
     context: TContext,
   ): Promise<Snapshot<TContext, TStates>>;
-  /**
-   * Persist a snapshot. See `Snapshot.version`: implementations with a
-   * versioned snapshot must reject stale writes with `ActorConflictError`.
-   */
+  /** Persist a snapshot; see `Snapshot.version` for stale-write rejection. */
   save(snapshot: Snapshot<TContext, TStates>): Promise<void>;
 }
 
@@ -913,12 +858,9 @@ export interface Adapter<TContext, TStates extends string> {
 // ============================================================
 
 /**
- * Arguments for `send`/`can`: a payload argument is required exactly when
- * some target of the event has an entry requiring a payload (that entry
- * payload type), or — when no target entry requires one — some branch
- * guard annotates a concrete payload type. Payload-free entries (fewer
- * than two parameters, or a payload typed `undefined`) and context-only
- * guards need no second argument.
+ * `send`/`can` arguments: a payload is required when an event target's
+ * entry requires one, or (plain targets) a guard annotates one; otherwise
+ * no second argument is taken.
  */
 export type ActorSendArgs<TStateNodes, E extends string> =
   PayloadForEvent<TStateNodes, E> extends infer TPayload
@@ -939,12 +881,7 @@ export type ActorSendMethod<
   ...args: ActorSendArgs<TStateNodes, E & string>
 ) => Promise<Actor<TContext, TStates, TEvents, TStateNodes>>;
 
-/**
- * Actor can method - synchronously checks whether `send` with the same
- * arguments would match a transition from the current state (evaluates
- * guards, including payload guards when a payload is supplied). A guard
- * that throws makes `can` throw, matching `send`.
- */
+/** Like `send` (same arguments, guards evaluated), but synchronous. */
 export type ActorCanMethod<TEvents extends string, TStateNodes> = <
   E extends TEvents,
 >(
@@ -963,25 +900,10 @@ export interface Actor<
   /** Message of the entry error handled by the last `onError` transition, or `""`. */
   readonly errorMessage: string;
   /**
-   * Non-empty events available from the current state for its current
-   * context. An event is listed when a branch is unguarded, a
-   * context-only guard (`guard.length <= 1`) matches the current context,
-   * is a payload guard (`guard.length > 1` — kept as a candidate and never
-   * called without a payload), or a context-only guard throws (kept as a
-   * candidate rather than throwing from this property). An event whose
-   * branches are all context-only guards returning false is omitted. Use
-   * `can(event, payload?)` for the exact check with a concrete payload —
-   * a listed payload candidate may still be rejected by `can`/`send`.
-   *
-   * Evaluated lazily on first access (never during construction or
-   * hydration) with a cloned context; the frozen result is cached per
-   * actor, and `send` returns a refreshed actor. Because
-   * `Function.length` stops counting at the first default or rest
-   * parameter, `(ctx, payload = {...}) => ...` reports length 1 and is
-   * evaluated as context-only with `undefined` (its default applies): if
-   * the default does not match, the event is omitted even though `can`
-   * with another payload could pass. Declare the payload parameter
-   * without a default to get candidate treatment.
+   * Events available from the current state/context. Payload guards are
+   * listed as candidates (never called without a payload); use `can()`
+   * for the exact check. Note `(ctx, payload = {...})` reports
+   * `Function.length` 1, so it is evaluated at its default instead.
    */
   readonly nextEvents: readonly TEvents[];
   send: ActorSendMethod<TContext, TStates, TEvents, TStateNodes>;
