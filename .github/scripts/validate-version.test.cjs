@@ -92,10 +92,11 @@ for (const [current, version, shouldPass] of [
   ['0.1.0', '0.2.0', true],
   ['1.0.0-alpha.2', '1.0.0-alpha.10', true],
   ['1.0.0', '1.0.0-rc1', false],
+  ['1.0.0', '0.9.0', false],
   ['1.0.0', '1.0.0', false],
   ['1.0.0', '1.0.0+build', false],
   ['1.0.0', 'v2.0.0', false],
-  ['1.0.0', '1.0.0-01', false],
+  ['1.0.0', '2.0.0-01', false],
 ]) {
   check(`cli: ${current} -> ${version}`, () => {
     assertEqual(runCli([version], current).ok, shouldPass);
