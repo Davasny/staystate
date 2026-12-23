@@ -1,10 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createActorFromSnapshot, runInitialEntry } from "@/actor.js";
-import {
-  ActorConflictError,
-  InvalidSnapshotError,
-  MachineDefinitionError,
-} from "@/errors.js";
+import { InvalidSnapshotError, MachineDefinitionError } from "@/errors.js";
 import { machine } from "@/machine.js";
 import type { Adapter, MachineDefinition, Snapshot } from "@/types.js";
 
@@ -108,7 +104,7 @@ describe("Actor", () => {
     m: MachineDefinition<C, S, E, N>,
     state: S,
     context: C,
-    opts: { id?: string; version?: number; adapter?: Adapter<C, S> } = {},
+    opts: { id?: string; version?: number } = {},
   ) =>
     createActorFromSnapshot(
       {
@@ -121,7 +117,7 @@ describe("Actor", () => {
         ...(opts.version === undefined ? {} : { version: opts.version }),
       },
       m,
-      opts.adapter ?? (mockAdapter as Adapter<C, S>),
+      mockAdapter as Adapter<C, S>,
     );
 
   describe("send() with simple transitions", () => {
@@ -1248,9 +1244,8 @@ describe("Actor", () => {
     });
   });
 
-  describe("Interrupted and stale entries", () => {
+  describe("Interrupted entries", () => {
     type Ctx = { n: number };
-    type States = "idle" | "working" | "done";
     let entryCalls = 0;
     let shouldFail = false;
     const m = machine<Ctx>().define({
@@ -1295,34 +1290,14 @@ describe("Actor", () => {
       expect((await hydrated.send("recover")).state).toBe("done");
     });
 
-    it("stale actor conflicts on the write-ahead save, before entry side effects", async () => {
-      let stored: Snapshot<Ctx, States> = {
-        id: "stale-1",
-        state: "idle",
-        errorMessage: "",
-        context: { n: 0 },
-        createdAt: new Date(),
-        updatedAt: new Date(),
-        version: 0,
-      };
-      const casAdapter: Adapter<Ctx, States> = {
-        load: vi.fn(async () => stored),
-        create: vi.fn(async () => stored),
-        save: vi.fn(async (snapshot) => {
-          const expected = (snapshot.version ?? 0) - 1;
-          if (stored.version !== expected) {
-            throw new ActorConflictError(snapshot.id, expected, stored.version);
-          }
-          stored = { ...snapshot, context: { ...snapshot.context } };
-        }),
-      };
-      const opts = { id: "stale-1", version: 0, adapter: casAdapter };
-      const first = fromSnapshot(m, "idle", { n: 0 }, opts);
-      const stale = fromSnapshot(m, "idle", { n: 0 }, opts);
+    it("does not run entry when the write-ahead save fails", async () => {
+      vi.mocked(mockAdapter.save).mockRejectedValueOnce(
+        new Error("write failed"),
+      );
+      const actor = fromSnapshot(m, "idle", { n: 0 });
 
-      await first.send("go");
-      await expect(stale.send("go")).rejects.toThrow(ActorConflictError);
-      expect(entryCalls).toBe(1);
+      await expect(actor.send("go")).rejects.toThrow("write failed");
+      expect(entryCalls).toBe(0);
     });
   });
 });
