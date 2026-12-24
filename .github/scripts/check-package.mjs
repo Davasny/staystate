@@ -25,11 +25,44 @@ try {
   const out = execFileSync("npm", ["pack", "--dry-run", "--json"], {
     cwd: root,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "pipe"],
   });
-  packedFiles = new Set(JSON.parse(out.trim())[0].files.map((f) => f.path));
-} catch {
-  fail("npm pack --dry-run failed; cannot verify tarball contents");
+
+  let parsed;
+  try {
+    parsed = JSON.parse(out.trim());
+  } catch (error) {
+    fail(
+      `npm pack --dry-run --json: could not parse JSON output — ${error.message}; stdout: ${out.trim().slice(0, 500)}`,
+    );
+  }
+
+  if (parsed !== undefined) {
+    // npm <12: [{ files: [{ path }] }]; npm >=12: { [name]: { files: [{ path }] } }
+    const entry = Array.isArray(parsed) ? parsed[0] : parsed?.[pkg.name];
+    if (
+      !Array.isArray(entry?.files) ||
+      entry.files.some((f) => typeof f?.path !== "string")
+    ) {
+      fail(
+        `npm pack --dry-run --json: unexpected output shape — expected files[] for ${pkg.name}; top-level: ${
+          Array.isArray(parsed)
+            ? `array (length ${parsed.length})`
+            : Object.keys(parsed ?? {}).join(", ") || typeof parsed
+        }`,
+      );
+    } else {
+      packedFiles = new Set(entry.files.map((f) => f.path));
+    }
+  }
+} catch (error) {
+  const detail =
+    [error.stderr?.toString().trim(), error.stdout?.toString().trim()]
+      .filter(Boolean)
+      .join("\n") || error.message;
+  fail(
+    `npm pack --dry-run --json failed${error.status != null ? ` (exit ${error.status})` : ""}: ${detail}`,
+  );
 }
 
 for (const subpath of Object.keys(expectedExports)) {
