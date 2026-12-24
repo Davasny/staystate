@@ -420,19 +420,25 @@ export type StateNode<TContext, TStates extends string> =
 /**
  * A looser state node type for input validation - preserves entry function types
  */
-export type InputStateNode<TContext> =
+export type InputStateNode<TContext, TStates extends string = string> =
   | {
-      on?: Record<string, EventTransitionDefinition<TContext, string, unknown>>;
+      on?: Record<
+        string,
+        EventTransitionDefinition<TContext, TStates, unknown>
+      >;
       entry?: undefined;
       onSuccess?: undefined;
       onError?: undefined;
     }
   | {
-      on?: Record<string, EventTransitionDefinition<TContext, string, unknown>>;
+      on?: Record<
+        string,
+        EventTransitionDefinition<TContext, TStates, unknown>
+      >;
       // biome-ignore lint/suspicious/noExplicitAny: Need any to preserve the actual event type from user input
       entry: (ctx: TContext, event: any) => TContext | Promise<TContext>;
-      onSuccess: SuccessTransitionDefinition<TContext, string>;
-      onError?: ErrorTransitionDefinition<TContext, string>;
+      onSuccess: SuccessTransitionDefinition<TContext, TStates>;
+      onError?: ErrorTransitionDefinition<TContext, TStates>;
     };
 
 type EventTransitionBranchForTarget<

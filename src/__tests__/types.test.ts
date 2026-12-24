@@ -236,13 +236,13 @@ describe("Type Inference", () => {
             const result: NameContext = { ...ctx, name: event.name };
             return result;
           },
-          // @ts-expect-error - invalid onSuccess guarded target
           onSuccess: [
             {
               guard: (ctx) => ctx.name.length > 0,
               target: "active",
             },
             {
+              // @ts-expect-error - invalid onSuccess guarded target
               target: "does_not_exist",
             },
           ],

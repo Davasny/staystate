@@ -30,7 +30,12 @@ import type {
  */
 export function machine<TContext>(): {
   define<
-    const TStateNodes extends Record<string, InputStateNode<TContext>>,
+    // Self-referential constraint: each target's contextual type is the
+    // union of state names, so string-literal completion offers them.
+    const TStateNodes extends Record<
+      string,
+      InputStateNode<TContext, keyof TStateNodes & string>
+    >,
     const TInitial extends keyof TStateNodes & string,
   >(
     config: ValidatedMachineConfig<TContext, TStateNodes, TInitial> extends {
